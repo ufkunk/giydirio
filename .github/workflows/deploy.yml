@@ -1,0 +1,282 @@
+# Giydirio (kombin) otomatik yayın: main'e push -> CI (ci.yml) -> imajlar GitHub'da derlenir -> sunucuya.
+# Sahibi: devops (Megumi Fushiguro). Mimari 3.7; kurulum ve kullanım: docs/kombin/deploy.md "Yayın".
+#
+# Nasıl çalışır:
+#   1. CI (ci.yml, workflow_call) geçer: typecheck, lint, biçim, test, imaj duman testi.
+#   2. Commit hâlâ main'in ucu değilse yayın atlanır (yeniden çalıştırma hariç; Tomodachi ile aynı kural).
+#   3. kombin-api:<12 haneli commit> ve kombin-migrate:<aynı> burada derlenir (sunucuda derleme YOK,
+#      mimari 3.3/3.7), `docker save | gzip` ile tek arşiv olur.
+#   4. Arşiv SSH ile `kombin-deploy@<sunucu>`'ya stdin'den gider. Sunucudaki anahtar kaydı zorunlu komutla
+#      yalnız /usr/local/sbin/kombin-deploy'u çalıştırabilir; betik yalnız `deploy <12 hex>`, `rollback`,
+#      `status` kabul eder. Compose dosyası, .env ve Caddy bloğu sunucuda sabittir, buradan GİTMEZ.
+#
+# Elle (Actions -> Deploy -> Run workflow): islem = yayinla | geri-al | durum.
+#
+# Secret'lar DEPO düzeyindedir (Settings -> Secrets and variables -> Actions -> Repository secrets):
+#   DEPLOY_SSH_KEY (kombin-deploy kullanıcısının özel anahtarı; Tomodachi'ninkinden AYRI),
+#   DEPLOY_HOST (sunucu IP'si), DEPLOY_KNOWN_HOSTS (sunucunun host anahtarı satırı).
+# Yoksa yayın adımı hata vermeden atlanır (depo ilk gönderildiğinde henüz sunucu kurulumu yoktur).
+# GitHub ortamı (`environment:`) BİLEREK kullanılmaz (A3, 2026-12-21): depo özel ve plan ücretsiz; bu
+# planda özel depoda ortam, ortam secret'ı, dal kısıtı ve dal koruması sunulmaz. `main` kısıtı üç işin
+# (ci, deploy, sunucu-komutu) `if: github.ref == 'refs/heads/main' && ...` koşuluyla sağlanır
+# (docs/kombin/deploy.md bölüm 6).
+# Üçüncü parti aksiyon KULLANILMAZ (düz git, docker, ssh). Sunucu host anahtarı denetimi açıktır.
+#
+# Actions dakika kotası (S-178): Markdown, yalnız mobil kod ve yalnız infra/ değişikliği yayın başlatmaz
+# (aşağıda `paths`). Yasal metinler (apps/api/src/web/legal/*.md) API'nin parçasıdır, yayınlar.
+# infra/ (compose, yayın/yedek betikleri) imaja girmez ve sunucuda SABİTTİR: değişikliği yayın değil,
+# kullanıcı onaylı sunucu bakımıdır (docs/kombin/deploy.md "Sunucu bakımı").
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    # Sıra önemlidir: sonraki desen öncekini ezer. Hepsi -> Markdown hariç -> mobil ve infra hariç ->
+    # yasal metinler ve imajın okuduğu mobil package.json yeniden dahil.
+    paths:
+      - '**'
+      - '!**/*.md'
+      - '!apps/mobile/**'
+      - '!infra/**'
+      - 'apps/mobile/package.json'
+      - 'apps/api/src/web/legal/**'
+  workflow_dispatch:
+    inputs:
+      islem:
+        description: 'yayinla = test edip sunucuya kur (yalnız main) | geri-al = sunucuda önceki sürüme dön (test yok) | durum = çalışan sürümü göster'
+        type: choice
+        options: [yayinla, geri-al, durum]
+        default: yayinla
+
+permissions:
+  contents: read
+
+env:
+  DEPLOY_USER: kombin-deploy
+
+jobs:
+  ci:
+    # deploy işiyle aynı koşul: main dışı dalda elle `yayinla` CI'ı boşuna koşturmaz (A4, K-3).
+    # push zaten yalnız main'e açık (yukarıda `branches: [main]`), ref şartı push'u değiştirmez.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.islem == 'yayinla')
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Sunucuya yayın
+    needs: ci
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.islem == 'yayinla')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Aynı anda tek Kombin yayını/geri dönüşü. Tomodachi'nin `tomodachi-production` grubundan AYRIDIR
+    # (ayrı depo; sunucuda da ayrı kilit). Sürmekte olan iptal edilmez.
+    concurrency:
+      group: kombin-production
+      cancel-in-progress: false
+    env:
+      DOCKER_BUILDKIT: '1'
+    steps:
+      - name: Secret'lar tanımlı mı?
+        id: hazir
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "::warning::Yayin atlandi: depo duzeyinde DEPLOY_* secret'lari yok (docs/kombin/deploy.md -> 6. GitHub hazirligi, Yayin hazirligi madde 4)."
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Arka arkaya iki push'ta CI'ı geç biten ESKİ commit yenisinin üzerine kurulmasın: yalnız main'in
+      # şu anki ucu kurulur. "Re-run all jobs" (run_attempt > 1) eski bir commit'e bilerek dönmenin yoludur.
+      - name: main'in en son commit'i mi?
+        id: guncel
+        if: steps.hazir.outputs.ok == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -eu
+          if [ "$RUN_ATTEMPT" -gt 1 ]; then
+            echo "Yeniden calistirma (deneme $RUN_ATTEMPT): en son commit denetimi atlandi, ${GITHUB_SHA:0:12} kurulacak."
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          uc=$(GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | awk -F'\t' '$2 == "refs/heads/main" { print $1 }')
+          if ! [[ "$uc" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::main dalinin ucu okunamadi. Yayin yapilmadi; tekrar: Actions -> Deploy -> Run workflow -> yayinla."
+            exit 1
+          fi
+          if [ "$uc" = "$GITHUB_SHA" ]; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Yayin atlandi: ${GITHUB_SHA:0:12} artik main'in ucu degil (uc: ${uc:0:12}). Bilerek kurmak icin: Re-run all jobs."
+            echo "### Yayın atlandı: \`${GITHUB_SHA:0:12}\` artık main'in en son commit'i değil" >> "$GITHUB_STEP_SUMMARY"
+            echo "ok=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Kodu al
+        if: steps.guncel.outputs.ok == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      # Sürüm etiketi = commit'in ilk 12 hanesi (sunucudaki VERSION_RE: ^[0-9a-f]{12}$). Etiketler her
+      # zaman sürümlüdür (`latest` yok): Tomodachi'nin `docker image prune -f`'i etiketli imajı silmez
+      # (mimari 3.7 "İmaj temizliği").
+      - name: İmajları derle ve paketle
+        if: steps.guncel.outputs.ok == '1'
+        run: |
+          set -euo pipefail
+          ver=${GITHUB_SHA:0:12}
+          [[ $ver =~ ^[0-9a-f]{12}$ ]] || { echo "::error::surum etiketi gecersiz"; exit 1; }
+          docker build -f apps/api/Dockerfile --target runtime \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "kombin-api:$ver" .
+          docker build -f apps/api/Dockerfile --target migrate \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "kombin-migrate:$ver" .
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' 'kombin-*'
+          # Arşivde YALNIZ bu iki etiket olmalı (sunucu yüklemeden önce manifest'i denetler).
+          docker save "kombin-api:$ver" "kombin-migrate:$ver" | gzip -6 > "$RUNNER_TEMP/kombin-images.tar.gz"
+          size=$(stat -c %s "$RUNNER_TEMP/kombin-images.tar.gz")
+          # Sunucu 2 GB üstünü reddeder (kombin-deploy MAX_ARCHIVE_BYTES).
+          (( size < 2 * 1024 * 1024 * 1024 )) || { echo "::error::imaj arsivi 2 GB'tan buyuk ($size bayt)"; exit 1; }
+          echo "arsiv: $((size / 1024 / 1024)) MB, sha256 $(sha256sum "$RUNNER_TEMP/kombin-images.tar.gz" | cut -c1-64)"
+          echo "VER=$ver" >> "$GITHUB_ENV"
+
+      - name: SSH ayarı
+        if: steps.guncel.outputs.ok == '1'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        # Aşağıdaki "sunucu-komutu" işindeki SSH ayarıyla AYNI tutulmalı.
+        run: |
+          set -eu
+          umask 077
+          d="$RUNNER_TEMP/ssh"
+          mkdir -p "$d"
+          case "$DEPLOY_HOST" in
+            -* | *[!0-9A-Za-z.:-]*) echo "::error::DEPLOY_HOST gecersiz (IP veya alan adi olmali)"; exit 1 ;;
+          esac
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          ssh-keygen -y -f "$d/key" > /dev/null 2>&1 || { echo "::error::DEPLOY_SSH_KEY okunamadi"; exit 1; }
+          awk -v h="$DEPLOY_HOST" '$1 == h { f = 1 } END { exit !f }' "$d/known_hosts" ||
+            { echo "::error::DEPLOY_KNOWN_HOSTS icinde DEPLOY_HOST icin kayit yok"; exit 1; }
+          cat > "$d/config" << EOF
+          Host kombin-sunucu
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            Port 22
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode yes
+            ConnectTimeout 20
+            ServerAliveInterval 30
+            ServerAliveCountMax 10
+            LogLevel ERROR
+          EOF
+
+      - name: Gönder ve yayınla
+        if: steps.guncel.outputs.ok == '1'
+        run: |
+          set -euo pipefail
+          # Sunucudaki betik çıktısı buraya akar (gizli değer ve api/worker logu yazdırmaz). Çıkış kodları
+          # (kombin/infra/deploy/kombin-deploy.sh başı): 0 tamam, 3 kilit, 4 önkoşul/ağ/tehlikeli anahtar,
+          # 5 arşiv geçersiz, 7 yedek, 8 migration (api/worker'a dokunulmadı), 10 sağlıksız -> önceki
+          # sürüme dönüldü, 11 dönüş de başarısız, 12 ilk yayın sağlıksız.
+          rc=0
+          ssh -F "$RUNNER_TEMP/ssh/config" kombin-sunucu "deploy $VER" < "$RUNNER_TEMP/kombin-images.tar.gz" || rc=$?
+          case $rc in
+            0) echo "### Yayın tamam: \`$VER\`" >> "$GITHUB_STEP_SUMMARY" ;;
+            4) echo "### Önkoşul/ayar hatası: hiçbir konteynere dokunulmadı (logdaki HATA satırı; docs/kombin/deploy.md -> Sorun giderme)" >> "$GITHUB_STEP_SUMMARY" ;;
+            10) echo "### Yeni sürüm sağlıksızdı, önceki sürüme dönüldü (uygulama çalışıyor)" >> "$GITHUB_STEP_SUMMARY" ;;
+            255) echo "::error::SSH baglantisi kurulamadi veya koptu. Kopmadan once yayin basladiysa sunucuda surer; sonucu: Run workflow -> durum." ;;
+            *) echo "### Yayın başarısız (çıkış $rc)" >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+          exit "$rc"
+
+      - name: Temizlik
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/kombin-images.tar.gz"
+
+  sunucu-komutu:
+    name: Sunucu komutu (${{ inputs.islem }})
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.islem == 'geri-al' || inputs.islem == 'durum')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # geri-al yayınlarla aynı sırada bekler; durum ayrı gruptadır (süren yayını beklemez).
+    concurrency:
+      group: ${{ inputs.islem == 'durum' && 'kombin-durum' || 'kombin-production' }}
+      cancel-in-progress: false
+    steps:
+      - name: SSH ayarı
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        # Yukarıdaki "deploy" işindeki SSH ayarıyla AYNI tutulmalı.
+        run: |
+          set -eu
+          umask 077
+          d="$RUNNER_TEMP/ssh"
+          mkdir -p "$d"
+          case "$DEPLOY_HOST" in
+            -* | *[!0-9A-Za-z.:-]*) echo "::error::DEPLOY_HOST gecersiz (IP veya alan adi olmali)"; exit 1 ;;
+          esac
+          printf '%s\n' "$DEPLOY_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          ssh-keygen -y -f "$d/key" > /dev/null 2>&1 || { echo "::error::DEPLOY_SSH_KEY okunamadi"; exit 1; }
+          awk -v h="$DEPLOY_HOST" '$1 == h { f = 1 } END { exit !f }' "$d/known_hosts" ||
+            { echo "::error::DEPLOY_KNOWN_HOSTS icinde DEPLOY_HOST icin kayit yok"; exit 1; }
+          cat > "$d/config" << EOF
+          Host kombin-sunucu
+            HostName $DEPLOY_HOST
+            User $DEPLOY_USER
+            Port 22
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            UserKnownHostsFile $d/known_hosts
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+            UpdateHostKeys no
+            BatchMode yes
+            ConnectTimeout 20
+            ServerAliveInterval 30
+            ServerAliveCountMax 10
+            LogLevel ERROR
+          EOF
+
+      - name: Çalıştır
+        env:
+          ISLEM: ${{ inputs.islem }}
+        run: |
+          set -euo pipefail
+          case "$ISLEM" in
+            geri-al) komut=rollback ;;
+            durum) komut=status ;;
+            *) echo "::error::bilinmeyen islem"; exit 2 ;;
+          esac
+          ssh -F "$RUNNER_TEMP/ssh/config" kombin-sunucu "$komut" < /dev/null
+
+      - name: Temizlik
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"

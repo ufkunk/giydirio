@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/
+coverage/
+package-lock.json
+apps/api/src/generated/
+# Tasarımdaki dosyanın birebir kopyası (Panda'nın docs/tasarim/kombin/web/kombin.css); biçimlenmez.
+apps/api/src/web/static/kombin.css

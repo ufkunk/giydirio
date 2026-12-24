@@ -1,0 +1,12 @@
+# Her gün 04:15 (sunucu saati) Kombin yedeği; Tomodachi'nin 03:30 yedeğinden sonra (mimari 3.4: ikisi
+# aynı anda diski yormasın). Persistent: sunucu o saatte kapalıysa açılınca çalışır.
+[Unit]
+Description=Giydirio (kombin) günlük yedek zamanlayıcısı
+
+[Timer]
+OnCalendar=*-*-* 04:15:00
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

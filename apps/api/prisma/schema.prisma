@@ -1,0 +1,922 @@
+// Giydirio (teknik ad: kombin) veri modeli. Ayrıntılı açıklama: docs/kombin/schema.md
+// (Tomodachi çalışma alanında). Sahibi: veritabanı (Toge Inumaki). Değişiklikte schema.md de
+// güncellenir. Tomodachi şemasından tamamen bağımsızdır (ayrı Postgres, ortak tablo yok).
+//
+// Adlandırma: model/alan adları İngilizce camelCase, tablo/kolon adları snake_case (@@map/@map).
+// Dizin adları schema.md'deki adlardır (`map:`); Prisma'nın varsayılan adı aynıysa yazılmadı.
+// Kimlikler UUID v4 (gen_random_uuid()); sıra created_at'ten gelir, id yalnız eşitlik bozucudur.
+// Zaman damgaları timestamptz(3), UTC.
+//
+// Şemada OLMAYANLAR (migration SQL'inde elle, Prisma diff'i görmez, kaybolmaz):
+//   - CHECK kısıtları (schema.md bölüm 3 ve 7.3; *_chk adlarıyla),
+//   - ICU harmanlama denetimi ("tr-TR-x-icu", init migration'ın başında),
+//   - media_files sayaç/silme kuyruğu trigger'ı (media_accounting migration'ı, schema.md 7.2),
+//   - media_usage'ın tek satırı (id = 1, init migration'ı ekler).
+// Bu yüzden `prisma db push` kullanılmaz; şema her ortamda migrate dev/deploy ile kurulur.
+//
+// Prisma 7: bağlantı adresi burada değil, prisma/prisma.config.mjs içinde (DATABASE_URL).
+
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  moduleFormat    = "esm"
+  /// Kısmi dizinler (@@index/@@unique ..., where: raw(...)). Koşulda IN (...) kullanılmaz
+  /// (Postgres = ANY (ARRAY[...])'e çevirir, diff her seferinde farklı görür); schema.md bölüm 1.
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------- Enum'lar (schema.md bölüm 2; packages/contract ile eşleşmesi test/schema.static.test.ts) ----------
+
+enum UserRole {
+  USER
+  MODERATOR
+  OWNER
+}
+
+enum LegalDocument {
+  TERMS_OF_USE
+  COMMUNITY_GUIDELINES
+}
+
+enum ConsentAction {
+  GRANTED
+  WITHDRAWN
+}
+
+enum CodePurpose {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}
+
+enum RateLimitKeyType {
+  IP
+  INSTALL
+  ACCOUNT
+  IDENTIFIER_IP
+  TARGET_EMAIL
+  TARGET_EMAIL_IP
+  USER
+  IP_BLOCK_24
+  GLOBAL
+}
+
+enum ItemCategory {
+  TOP
+  BOTTOM
+  ONE_PIECE
+  OUTERWEAR
+  SHOES
+  ACCESSORY
+}
+
+enum ItemColor {
+  BLACK
+  WHITE
+  GRAY
+  NAVY
+  BLUE
+  RED
+  GREEN
+  YELLOW
+  BROWN
+  BEIGE
+  PINK
+  PURPLE
+  ORANGE
+  PATTERNED
+}
+
+enum Season {
+  SUMMER
+  SPRING_AUTUMN
+  WINTER
+}
+
+enum Activity {
+  CASUAL
+  WORK_SCHOOL
+  SPORT
+  EVENT
+  MEETUP
+  HOME
+}
+
+enum ProcessingStatus {
+  PROCESSING
+  READY
+  FAILED
+}
+
+enum MediaKind {
+  ITEM_PHOTO
+  ITEM_CUTOUT
+  SHARE_PHOTO
+  SHARE_ITEM_COPY
+}
+
+enum CleanupStatus {
+  PENDING
+  DONE
+  FAILED
+}
+
+enum ItemView {
+  CUTOUT
+  ORIGINAL
+}
+
+enum OutfitVerdict {
+  LIKE
+  DISLIKE
+}
+
+enum ShareVisibility {
+  NORMAL
+  AUTO_HIDDEN
+  SUSPENSION_HIDDEN
+}
+
+enum FriendRequestStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  WITHDRAWN
+  CANCELLED
+}
+
+enum NotificationType {
+  SHARE_LIKE
+  FRIEND_NEW_SHARE
+  FRIEND_REQUEST_ACCEPTED
+  SHARE_REMOVED
+}
+
+enum CaseTargetType {
+  SHARE
+  USER
+}
+
+enum CaseStatus {
+  OPEN
+  RESOLVED
+}
+
+enum CaseOutcome {
+  DISMISSED
+  SHARE_REMOVED
+  ACCOUNT_SUSPENDED
+  CONTENT_DELETED
+}
+
+enum ReportReason {
+  NUDITY_SEXUAL
+  HARASSMENT
+  HATE_SPEECH
+  VIOLENCE
+  SPAM
+  INAPPROPRIATE_NAME
+  INAPPROPRIATE_SHARES
+  SPAM_OR_FAKE_ACCOUNT
+  OTHER
+}
+
+enum ModActionType {
+  VIEW_CASE
+  DISMISS
+  REMOVE_SHARE
+  SUSPEND_ACCOUNT
+  UNSUSPEND_ACCOUNT
+  AUTO_HIDE
+}
+
+enum ModActorType {
+  MODERATOR
+  SYSTEM
+}
+
+enum ConflictFlag {
+  NONE
+  ABOUT_SELF
+  OWN_REPORT
+}
+
+enum BannedWordMatch {
+  WHOLE_WORD
+  SUBSTRING
+}
+
+enum ModeratorAlertKind {
+  NEW_CASE
+  DEADLINE_20H
+}
+
+// ---------- 3.1 Hesap ve oturum ----------
+
+/// Kullanıcı adı sicili: etkin, silinmiş (silmeden 2 yıl kilit, sonra günlük temizlikte silinir; karar 57) ve 24 saatlik ad ayırmaları.
+model Username {
+  usernameKey       String    @id @map("username_key") @db.VarChar(20)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  accountDeletedAt  DateTime? @map("account_deleted_at") @db.Timestamptz(3)
+  reservedUntil     DateTime? @map("reserved_until") @db.Timestamptz(3)
+  reservedByKeyHash Bytes?    @map("reserved_by_key_hash")
+  user              User?
+
+  @@index([reservedUntil], map: "usernames_reserved_until_idx", where: raw("reserved_until IS NOT NULL"))
+  @@map("usernames")
+}
+
+model User {
+  id                    String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email                 String    @unique @db.VarChar(254)
+  username              String    @db.VarChar(20)
+  usernameKey           String    @unique @map("username_key") @db.VarChar(20)
+  displayName           String    @map("display_name") @db.VarChar(40)
+  passwordHash          String    @map("password_hash")
+  role                  UserRole  @default(USER)
+  emailVerifiedAt       DateTime? @map("email_verified_at") @db.Timestamptz(3)
+  ageCheckPassedAt      DateTime  @map("age_check_passed_at") @db.Timestamptz(3)
+  suspendedAt           DateTime? @map("suspended_at") @db.Timestamptz(3)
+  suspendedById         String?   @map("suspended_by_id") @db.Uuid
+  suspendedWasModerator Boolean   @default(false) @map("suspended_was_moderator")
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// Veritabanında DEFAULT yok; ham SQL ile INSERT'te verilmelidir.
+  updatedAt             DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  usernameRecord Username @relation(fields: [usernameKey], references: [usernameKey], onDelete: Restrict)
+  suspendedBy    User?    @relation("UserSuspendedBy", fields: [suspendedById], references: [id], onDelete: SetNull)
+  suspendedUsers User[]   @relation("UserSuspendedBy")
+
+  sessions               Session[]
+  verificationCodes      VerificationCode[]
+  preference             UserPreference?
+  legalAcceptances       LegalAcceptance[]
+  locationConsentEvents  LocationConsentEvent[]
+  wardrobeItems          WardrobeItem[]
+  mediaFiles             MediaFile[]
+  outfitFeedbacks        OutfitFeedback[]
+  outfitImpressions      OutfitImpression[]
+  wearLogs               WearLog[]
+  shares                 Share[]
+  shareLikes             ShareLike[]
+  hiddenShares           HiddenShare[]
+  sentFriendRequests     FriendRequest[]        @relation("FriendRequestSender")
+  receivedFriendRequests FriendRequest[]        @relation("FriendRequestRecipient")
+  friendshipsAsLow       Friendship[]           @relation("FriendshipLow")
+  friendshipsAsHigh      Friendship[]           @relation("FriendshipHigh")
+  blocksMade             UserBlock[]            @relation("BlockBlocker")
+  blocksReceived         UserBlock[]            @relation("BlockBlocked")
+  notifications          Notification[]         @relation("NotificationRecipient")
+  notificationsAsActor   Notification[]         @relation("NotificationActor")
+  casesAsTarget          ModerationCase[]       @relation("CaseTarget")
+  casesResolved          ModerationCase[]       @relation("CaseResolver")
+  reports                Report[]
+  modActionsAsActor      ModerationAction[]     @relation("ModActionActor")
+  modActionsAsTarget     ModerationAction[]     @relation("ModActionTarget")
+  moderatorAlertState    ModeratorAlertState?
+  moderatorCaseAlerts    ModeratorCaseAlert[]
+
+  @@unique([role], map: "users_single_owner_key", where: raw("role = 'OWNER'"))
+  @@index([suspendedAt(sort: Desc), id(sort: Desc)], map: "users_suspended_list_idx", where: raw("suspended_at IS NOT NULL"))
+  @@map("users")
+}
+
+model Session {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  tokenHash         Bytes     @unique @map("token_hash")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastUsedAt        DateTime  @default(now()) @map("last_used_at") @db.Timestamptz(3)
+  expiresAt         DateTime  @map("expires_at") @db.Timestamptz(3)
+  absoluteExpiresAt DateTime? @map("absolute_expires_at") @db.Timestamptz(3)
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model UserPreference {
+  userId       String    @id @map("user_id") @db.Uuid
+  cityId       Int?      @map("city_id")
+  lastActivity Activity? @map("last_activity")
+  /// Hazır avatar kimliği; CHECK 1..20 (user_preferences_avatar_id_chk). Varsayılan yok, NULL = seçilmedi.
+  avatarId     Int?      @map("avatar_id") @db.SmallInt
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_preferences")
+}
+
+model LegalAcceptance {
+  id         String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String        @map("user_id") @db.Uuid
+  document   LegalDocument
+  version    Int
+  acceptedAt DateTime      @default(now()) @map("accepted_at") @db.Timestamptz(3)
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, document, version], map: "legal_acceptances_user_document_version_key")
+  @@map("legal_acceptances")
+}
+
+model LocationConsentEvent {
+  id          String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId      String        @map("user_id") @db.Uuid
+  action      ConsentAction
+  textVersion Int           @map("text_version")
+  createdAt   DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  user        User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)], map: "location_consent_events_user_created_idx")
+  @@map("location_consent_events")
+}
+
+// ---------- 3.2 Kodlar, sınırlar, engel listesi ----------
+
+model VerificationCode {
+  challengeId     String      @id @default(dbgenerated("gen_random_uuid()")) @map("challenge_id") @db.Uuid
+  userId          String?     @map("user_id") @db.Uuid
+  isDecoy         Boolean     @default(false) @map("is_decoy")
+  purpose         CodePurpose
+  targetEmailHmac Bytes       @map("target_email_hmac")
+  codeHmac        Bytes       @map("code_hmac")
+  requesterIpHmac Bytes       @map("requester_ip_hmac")
+  attemptCount    Int         @default(0) @map("attempt_count") @db.SmallInt
+  expiresAt       DateTime    @map("expires_at") @db.Timestamptz(3)
+  consumedAt      DateTime?   @map("consumed_at") @db.Timestamptz(3)
+  lockedAt        DateTime?   @map("locked_at") @db.Timestamptz(3)
+  createdAt       DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// rev. 1.4 (K-3): Restrict. Kullanıcı silinmeden önce satırları tuzağa çevrilir (schema.md 3.2).
+  user            User?       @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([targetEmailHmac, purpose, requesterIpHmac], map: "verification_codes_email_purpose_ip_key")
+  @@index([targetEmailHmac, purpose, expiresAt], map: "verification_codes_active_count_idx", where: raw("is_decoy = false"))
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("verification_codes")
+}
+
+model CodeIpLockout {
+  targetEmailHmac   Bytes     @map("target_email_hmac")
+  requesterIpHmac   Bytes     @map("requester_ip_hmac")
+  consecutiveLocked Int       @default(0) @map("consecutive_locked") @db.SmallInt
+  blockedUntil      DateTime? @map("blocked_until") @db.Timestamptz(3)
+  updatedAt         DateTime  @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@id([targetEmailHmac, requesterIpHmac])
+  @@index([updatedAt])
+  @@map("code_ip_lockouts")
+}
+
+model EmailCodeCapStreak {
+  targetEmailHmac Bytes    @id @map("target_email_hmac")
+  lastCappedOn    DateTime @map("last_capped_on") @db.Date
+  streakDays      Int      @default(1) @map("streak_days") @db.SmallInt
+
+  @@map("email_code_cap_streaks")
+}
+
+model CodeEmailBlock {
+  targetEmailHmac Bytes    @id @map("target_email_hmac")
+  blockedUntil    DateTime @map("blocked_until") @db.Timestamptz(3)
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("code_email_blocks")
+}
+
+model EmailBlockListEntry {
+  emailHmac Bytes    @id @map("email_hmac")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  @@index([expiresAt])
+  @@map("email_block_list")
+}
+
+model RateLimitCounter {
+  rule         String           @db.VarChar(48)
+  keyType      RateLimitKeyType @map("key_type")
+  keyHash      Bytes            @map("key_hash")
+  windowStart  DateTime         @map("window_start") @db.Timestamptz(3)
+  count        Int              @default(0)
+  blockedUntil DateTime?        @map("blocked_until") @db.Timestamptz(3)
+  expiresAt    DateTime         @map("expires_at") @db.Timestamptz(3)
+
+  @@id([rule, keyType, keyHash, windowStart])
+  @@index([expiresAt])
+  @@map("rate_limit_counters")
+}
+
+model EmailDailyUsage {
+  day               DateTime @id @db.Date
+  totalCount        Int      @default(0) @map("total_count")
+  registrationCount Int      @default(0) @map("registration_count")
+  updatedAt         DateTime @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@map("email_daily_usage")
+}
+
+// ---------- 3.3 Gardırop ve medya ----------
+
+model WardrobeItem {
+  id                     String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerId                String           @map("owner_id") @db.Uuid
+  clientUploadId         String           @map("client_upload_id") @db.Uuid
+  sourceHash             Bytes?           @map("source_hash")
+  status                 ProcessingStatus @default(PROCESSING)
+  /// rev. 1.4 (Ö-E): başlayıp kontrollü bitmeyen worker denemesi.
+  openAttempts           Int              @default(0) @map("open_attempts") @db.SmallInt
+  /// rev. 1.5: son worker denemesinin başlangıcı (saatlik süpürme ölçütü).
+  attemptStartedAt       DateTime?        @map("attempt_started_at") @db.Timestamptz(3)
+  category               ItemCategory?
+  colors                 ItemColor[]      @default([])
+  seasons                Season[]         @default([])
+  activities             Activity[]       @default([])
+  suggestedColor         ItemColor?       @map("suggested_color")
+  isTagged               Boolean          @default(false) @map("is_tagged")
+  isDirty                Boolean          @default(false) @map("is_dirty")
+  // rev. 1.8: arka plan temizleme (KOMBIN-GARDIROP-05)
+  readyAt                DateTime?        @map("ready_at") @db.Timestamptz(3)
+  cleanupStatus          CleanupStatus?   @map("cleanup_status")
+  preferredView          ItemView         @default(CUTOUT) @map("preferred_view")
+  uploaderInstallHash    Bytes?           @map("uploader_install_hash")
+  cutoutOpenAttempts     Int              @default(0) @map("cutout_open_attempts") @db.SmallInt
+  cutoutAttemptStartedAt DateTime?        @map("cutout_attempt_started_at") @db.Timestamptz(3)
+  createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  owner         User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  photo         MediaFile?           @relation("ItemPhoto")
+  cutout        MediaFile?           @relation("ItemCutout")
+  shareCopies   ShareItemCopy[]
+  feedbackItems OutfitFeedbackItem[]
+  wearLogItems  WearLogItem[]
+
+  @@unique([ownerId, clientUploadId], map: "wardrobe_items_owner_upload_key")
+  @@index([ownerId, createdAt(sort: Desc), id(sort: Desc)], map: "wardrobe_items_owner_created_idx")
+  @@index([ownerId, sourceHash], map: "wardrobe_items_owner_source_hash_idx")
+  @@index([updatedAt], map: "wardrobe_items_failed_idx", where: raw("status = 'FAILED'"))
+  @@index([ownerId, createdAt], map: "wardrobe_items_processing_idx", where: raw("status = 'PROCESSING'"))
+  @@index([readyAt], map: "wardrobe_items_cleanup_pending_idx", where: raw("cleanup_status = 'PENDING'"))
+  @@map("wardrobe_items")
+}
+
+/// Medyanın kendisi diskte; burada yalnız rastgele anahtar, tür, boyut, bayt ve işlenme durumu.
+model MediaFile {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerId         String    @map("owner_id") @db.Uuid
+  kind            MediaKind
+  wardrobeItemId  String?   @unique @map("wardrobe_item_id") @db.Uuid
+  cutoutItemId    String?   @unique @map("cutout_item_id") @db.Uuid
+  shareId         String?   @unique @map("share_id") @db.Uuid
+  shareItemCopyId String?   @unique @map("share_item_copy_id") @db.Uuid
+  storageKey      String    @unique @map("storage_key") @db.VarChar(64)
+  uploadKey       String?   @map("upload_key") @db.VarChar(64)
+  processedAt     DateTime? @map("processed_at") @db.Timestamptz(3)
+  width           Int?      @db.SmallInt
+  height          Int?      @db.SmallInt
+  largeBytes      Int       @default(0) @map("large_bytes")
+  smallBytes      Int       @default(0) @map("small_bytes")
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  owner         User           @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  wardrobeItem  WardrobeItem?  @relation("ItemPhoto", fields: [wardrobeItemId], references: [id], onDelete: Cascade)
+  cutoutItem    WardrobeItem?  @relation("ItemCutout", fields: [cutoutItemId], references: [id], onDelete: Cascade)
+  share         Share?         @relation(fields: [shareId], references: [id], onDelete: Cascade)
+  shareItemCopy ShareItemCopy? @relation(fields: [shareItemCopyId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId])
+  @@index([createdAt], map: "media_files_unprocessed_idx", where: raw("processed_at IS NULL"))
+  @@index([ownerId], map: "media_files_cutout_processing_idx", where: raw("kind = 'ITEM_CUTOUT' AND processed_at IS NULL"))
+  @@map("media_files")
+}
+
+/// Tek satırlık canlı medya sayacı (id = 1); trigger günceller. Sayaçta CHECK >= 0 bilerek yok.
+model MediaUsage {
+  id           Int       @id @default(1) @db.SmallInt
+  totalBytes   BigInt    @default(0) @map("total_bytes")
+  shareBytes   BigInt    @default(0) @map("share_bytes")
+  updatedAt    DateTime  @default(now()) @map("updated_at") @db.Timestamptz(3)
+  reconciledAt DateTime? @map("reconciled_at") @db.Timestamptz(3)
+
+  @@map("media_usage")
+}
+
+/// Silinecek dosyaların giden kutusu (trigger yazar, worker işler). İç kimlik, dışa çıkmaz.
+model MediaDeletionQueue {
+  id         BigInt   @id @default(autoincrement())
+  storageKey String   @map("storage_key") @db.VarChar(64)
+  uploadKey  String?  @map("upload_key") @db.VarChar(64)
+  enqueuedAt DateTime @default(now()) @map("enqueued_at") @db.Timestamptz(3)
+  attempts   Int      @default(0) @db.SmallInt
+
+  @@map("media_deletion_queue")
+}
+
+// ---------- 3.4 Öneri, geri bildirim, geçmiş ----------
+
+model OutfitFeedback {
+  id        String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String               @map("user_id") @db.Uuid
+  outfitKey Bytes                @map("outfit_key")
+  verdict   OutfitVerdict
+  createdAt DateTime             @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime             @default(now()) @map("updated_at") @db.Timestamptz(3)
+  user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items     OutfitFeedbackItem[]
+
+  @@unique([userId, outfitKey], map: "outfit_feedback_user_key_key")
+  @@index([userId, updatedAt(sort: Desc), id(sort: Desc)], map: "outfit_feedback_liked_idx", where: raw("verdict = 'LIKE'"))
+  @@map("outfit_feedback")
+}
+
+model OutfitFeedbackItem {
+  feedbackId     String         @map("feedback_id") @db.Uuid
+  wardrobeItemId String         @map("wardrobe_item_id") @db.Uuid
+  slot           ItemCategory
+  feedback       OutfitFeedback @relation(fields: [feedbackId], references: [id], onDelete: Cascade)
+  wardrobeItem   WardrobeItem   @relation(fields: [wardrobeItemId], references: [id], onDelete: Cascade)
+
+  @@id([feedbackId, wardrobeItemId])
+  @@index([wardrobeItemId], map: "outfit_feedback_items_item_idx")
+  @@map("outfit_feedback_items")
+}
+
+model OutfitImpression {
+  userId    String   @map("user_id") @db.Uuid
+  localDate DateTime @map("local_date") @db.Date
+  outfitKey Bytes    @map("outfit_key")
+  shownAt   DateTime @default(now()) @map("shown_at") @db.Timestamptz(3)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, localDate, outfitKey])
+  @@map("outfit_impressions")
+}
+
+model WearLog {
+  id            String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String        @map("user_id") @db.Uuid
+  localDate     DateTime      @map("local_date") @db.Date
+  outfitKey     Bytes         @map("outfit_key")
+  activity      Activity
+  tempMaxC      Decimal?      @map("temp_max_c") @db.Decimal(4, 1)
+  precipitation Boolean?
+  manualSeason  Season?       @map("manual_season")
+  createdAt     DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items         WearLogItem[]
+  /// En çok bir FAILED olmayan paylaşım (shares_wear_log_active_key); API'de tek `share` alanı (schema.md 3.4).
+  shares        Share[]
+
+  @@unique([userId, localDate, outfitKey], map: "wear_logs_user_date_key_key")
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)], map: "wear_logs_user_created_idx")
+  @@map("wear_logs")
+}
+
+model WearLogItem {
+  wearLogId      String       @map("wear_log_id") @db.Uuid
+  wardrobeItemId String       @map("wardrobe_item_id") @db.Uuid
+  slot           ItemCategory
+  wearLog        WearLog      @relation(fields: [wearLogId], references: [id], onDelete: Cascade)
+  wardrobeItem   WardrobeItem @relation(fields: [wardrobeItemId], references: [id], onDelete: Cascade)
+
+  @@id([wearLogId, wardrobeItemId])
+  @@index([wardrobeItemId], map: "wear_log_items_item_idx")
+  @@map("wear_log_items")
+}
+
+// ---------- 3.5 Paylaşım ve beğeni ----------
+
+model Share {
+  id               String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  authorId         String           @map("author_id") @db.Uuid
+  clientRequestId  String           @map("client_request_id") @db.Uuid
+  wearLogId        String?          @map("wear_log_id") @db.Uuid
+  caption          String           @default("") @db.VarChar(2200)
+  activity         Activity
+  tempMaxC         Decimal?         @map("temp_max_c") @db.Decimal(4, 1)
+  precipitation    Boolean?
+  manualSeason     Season?          @map("manual_season")
+  status           ProcessingStatus @default(PROCESSING)
+  openAttempts     Int              @default(0) @map("open_attempts") @db.SmallInt
+  attemptStartedAt DateTime?        @map("attempt_started_at") @db.Timestamptz(3)
+  visibility       ShareVisibility  @default(NORMAL)
+  autoHiddenAt     DateTime?        @map("auto_hidden_at") @db.Timestamptz(3)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  author          User             @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  wearLog         WearLog?         @relation(fields: [wearLogId], references: [id], onDelete: SetNull)
+  photo           MediaFile?
+  itemCopies      ShareItemCopy[]
+  likes           ShareLike[]
+  hiddenBy        HiddenShare[]
+  notifications   Notification[]
+  moderationCases ModerationCase[]
+  reportSnapshots ReportShare[]
+
+  @@unique([authorId, clientRequestId], map: "shares_author_client_request_key")
+  @@unique([wearLogId], map: "shares_wear_log_active_key", where: raw("status <> 'FAILED'"))
+  @@index([wearLogId], map: "shares_wear_log_id_idx")
+  @@index([updatedAt], map: "shares_failed_idx", where: raw("status = 'FAILED'"))
+  @@index([authorId, createdAt], map: "shares_processing_idx", where: raw("status = 'PROCESSING'"))
+  @@index([authorId, createdAt(sort: Desc), id(sort: Desc)], map: "shares_author_feed_idx", where: raw("status = 'READY'"))
+  @@map("shares")
+}
+
+model ShareItemCopy {
+  id             String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  shareId        String       @map("share_id") @db.Uuid
+  wardrobeItemId String       @map("wardrobe_item_id") @db.Uuid
+  category       ItemCategory
+  position       Int          @db.SmallInt
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  share          Share        @relation(fields: [shareId], references: [id], onDelete: Cascade)
+  wardrobeItem   WardrobeItem @relation(fields: [wardrobeItemId], references: [id], onDelete: Cascade)
+  media          MediaFile?
+
+  @@unique([shareId, wardrobeItemId], map: "share_item_copies_share_item_key")
+  @@index([wardrobeItemId], map: "share_item_copies_item_idx")
+  @@map("share_item_copies")
+}
+
+model ShareLike {
+  shareId   String   @map("share_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  share     Share    @relation(fields: [shareId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([shareId, userId])
+  @@index([shareId, createdAt(sort: Desc), userId(sort: Desc)], map: "share_likes_list_idx")
+  @@index([userId])
+  @@map("share_likes")
+}
+
+model HiddenShare {
+  userId    String   @map("user_id") @db.Uuid
+  shareId   String   @map("share_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  share     Share    @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@id([userId, shareId])
+  @@index([shareId])
+  @@map("hidden_shares")
+}
+
+// ---------- 3.6 Arkadaşlık ve engelleme ----------
+
+model FriendRequest {
+  id          String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  senderId    String              @map("sender_id") @db.Uuid
+  recipientId String              @map("recipient_id") @db.Uuid
+  status      FriendRequestStatus @default(PENDING)
+  createdAt   DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  resolvedAt  DateTime?           @map("resolved_at") @db.Timestamptz(3)
+  sender      User                @relation("FriendRequestSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipient   User                @relation("FriendRequestRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@unique([senderId, recipientId], map: "friend_requests_pending_pair_key", where: raw("status = 'PENDING'"))
+  @@index([recipientId, createdAt(sort: Desc), id(sort: Desc)], map: "friend_requests_inbox_idx", where: raw("status = 'PENDING'"))
+  @@index([senderId, createdAt], map: "friend_requests_sender_created_idx")
+  @@index([recipientId, senderId, createdAt], map: "friend_requests_recipient_sender_idx")
+  @@index([resolvedAt])
+  @@map("friend_requests")
+}
+
+/// Karşılıklı arkadaşlık: tek satır, sıralı çift (user_low_id < user_high_id, CHECK).
+model Friendship {
+  userLowId  String   @map("user_low_id") @db.Uuid
+  userHighId String   @map("user_high_id") @db.Uuid
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  userLow    User     @relation("FriendshipLow", fields: [userLowId], references: [id], onDelete: Cascade)
+  userHigh   User     @relation("FriendshipHigh", fields: [userHighId], references: [id], onDelete: Cascade)
+
+  @@id([userLowId, userHighId])
+  @@index([userHighId, userLowId], map: "friendships_high_low_idx")
+  @@map("friendships")
+}
+
+model UserBlock {
+  blockerId String   @map("blocker_id") @db.Uuid
+  blockedId String   @map("blocked_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  blocker   User     @relation("BlockBlocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked   User     @relation("BlockBlocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockerId, createdAt(sort: Desc), blockedId(sort: Desc)], map: "user_blocks_list_idx")
+  @@index([blockedId, blockerId], map: "user_blocks_blocked_idx")
+  @@map("user_blocks")
+}
+
+// ---------- 3.7 Bildirimler ----------
+
+model Notification {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  recipientId String           @map("recipient_id") @db.Uuid
+  type        NotificationType
+  shareId     String?          @map("share_id") @db.Uuid
+  actorId     String?          @map("actor_id") @db.Uuid
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  sortAt      DateTime         @default(now()) @map("sort_at") @db.Timestamptz(3)
+  readAt      DateTime?        @map("read_at") @db.Timestamptz(3)
+  recipient   User             @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  actor       User?            @relation("NotificationActor", fields: [actorId], references: [id], onDelete: Cascade)
+  share       Share?           @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@unique([shareId], map: "notifications_share_like_key", where: raw("type = 'SHARE_LIKE'"))
+  @@unique([recipientId, shareId], map: "notifications_new_share_key", where: raw("type = 'FRIEND_NEW_SHARE'"))
+  @@index([recipientId, sortAt(sort: Desc), id(sort: Desc)], map: "notifications_list_idx")
+  @@index([recipientId], map: "notifications_unread_idx", where: raw("read_at IS NULL"))
+  @@index([shareId], map: "notifications_share_id_idx")
+  @@index([actorId])
+  @@index([sortAt])
+  @@map("notifications")
+}
+
+// ---------- 3.8 Moderasyon ----------
+
+model ModerationCase {
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  targetType         CaseTargetType @map("target_type")
+  shareId            String?        @map("share_id") @db.Uuid
+  targetUserId       String?        @map("target_user_id") @db.Uuid
+  targetUsername     String         @map("target_username") @db.VarChar(20)
+  status             CaseStatus     @default(OPEN)
+  outcome            CaseOutcome?
+  firstReportAt      DateTime       @default(now()) @map("first_report_at") @db.Timestamptz(3)
+  autoHiddenAt       DateTime?      @map("auto_hidden_at") @db.Timestamptz(3)
+  contentDeletedAt   DateTime?      @map("content_deleted_at") @db.Timestamptz(3)
+  resolvedAt         DateTime?      @map("resolved_at") @db.Timestamptz(3)
+  resolvedById       String?        @map("resolved_by_id") @db.Uuid
+  resolvedByUsername String?        @map("resolved_by_username") @db.VarChar(20)
+
+  share           Share?               @relation(fields: [shareId], references: [id], onDelete: SetNull)
+  targetUser      User?                @relation("CaseTarget", fields: [targetUserId], references: [id], onDelete: SetNull)
+  resolvedBy      User?                @relation("CaseResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  reports         Report[]
+  actions         ModerationAction[]
+  moderatorAlerts ModeratorCaseAlert[]
+
+  @@unique([id, targetType], map: "moderation_cases_id_type_key")
+  @@unique([shareId], map: "moderation_cases_open_share_key", where: raw("status = 'OPEN'"))
+  @@unique([targetUserId], map: "moderation_cases_open_user_key", where: raw("status = 'OPEN' AND target_type = 'USER'"))
+  @@index([firstReportAt, id], map: "moderation_cases_open_list_idx", where: raw("status = 'OPEN'"))
+  @@index([resolvedAt], map: "moderation_cases_resolved_at_idx", where: raw("status = 'RESOLVED'"))
+  @@index([targetUserId], map: "moderation_cases_target_user_idx")
+  @@map("moderation_cases")
+}
+
+model Report {
+  id                String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId            String         @map("case_id") @db.Uuid
+  targetType        CaseTargetType @map("target_type")
+  reporterId        String?        @map("reporter_id") @db.Uuid
+  reason            ReportReason
+  description       String         @default("") @db.VarChar(500)
+  friendRequests30d Int?           @map("friend_requests_30d") @db.SmallInt
+  createdAt         DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  case     ModerationCase @relation(fields: [caseId, targetType], references: [id, targetType], onDelete: Cascade)
+  reporter User?          @relation(fields: [reporterId], references: [id], onDelete: SetNull)
+  shares   ReportShare[]
+
+  @@unique([caseId, reporterId], map: "reports_case_reporter_key")
+  @@index([reporterId, createdAt], map: "reports_reporter_created_idx")
+  @@map("reports")
+}
+
+model ReportShare {
+  reportId String @map("report_id") @db.Uuid
+  shareId  String @map("share_id") @db.Uuid
+  report   Report @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  share    Share  @relation(fields: [shareId], references: [id], onDelete: Cascade)
+
+  @@id([reportId, shareId])
+  @@index([shareId, reportId], map: "report_shares_share_idx")
+  @@map("report_shares")
+}
+
+model ModerationAction {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  caseId            String?       @map("case_id") @db.Uuid
+  action            ModActionType
+  actorType         ModActorType  @map("actor_type")
+  actorId           String?       @map("actor_id") @db.Uuid
+  actorUsername     String?       @map("actor_username") @db.VarChar(20)
+  targetUserId      String?       @map("target_user_id") @db.Uuid
+  targetUsername    String        @map("target_username") @db.VarChar(20)
+  caseFirstReportAt DateTime?     @map("case_first_report_at") @db.Timestamptz(3)
+  caseResolvedAt    DateTime?     @map("case_resolved_at") @db.Timestamptz(3)
+  conflictFlag      ConflictFlag  @default(NONE) @map("conflict_flag")
+  shareRestored     Boolean       @default(false) @map("share_restored")
+  reportCount       Int?          @map("report_count") @db.SmallInt
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  retentionStartsAt DateTime?     @map("retention_starts_at") @db.Timestamptz(3)
+
+  case       ModerationCase? @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  actor      User?           @relation("ModActionActor", fields: [actorId], references: [id], onDelete: SetNull)
+  targetUser User?           @relation("ModActionTarget", fields: [targetUserId], references: [id], onDelete: SetNull)
+
+  @@index([retentionStartsAt], map: "moderation_actions_retention_idx")
+  @@index([targetUserId], map: "moderation_actions_open_suspension_idx", where: raw("action = 'SUSPEND_ACCOUNT' AND retention_starts_at IS NULL"))
+  @@index([caseId, actorId, action], map: "moderation_actions_case_actor_idx")
+  @@index([actorId], map: "moderation_actions_actor_idx")
+  @@map("moderation_actions")
+}
+
+model ModeratorAlertState {
+  moderatorId String    @id @map("moderator_id") @db.Uuid
+  lastEmailAt DateTime? @map("last_email_at") @db.Timestamptz(3)
+  moderator   User      @relation(fields: [moderatorId], references: [id], onDelete: Cascade)
+
+  @@map("moderator_alert_states")
+}
+
+model ModeratorCaseAlert {
+  moderatorId String             @map("moderator_id") @db.Uuid
+  caseId      String             @map("case_id") @db.Uuid
+  kind        ModeratorAlertKind
+  sentAt      DateTime           @default(now()) @map("sent_at") @db.Timestamptz(3)
+  moderator   User               @relation(fields: [moderatorId], references: [id], onDelete: Cascade)
+  case        ModerationCase     @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@id([moderatorId, caseId, kind])
+  @@index([caseId], map: "moderator_case_alerts_case_idx")
+  @@map("moderator_case_alerts")
+}
+
+model BannedWord {
+  id        String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  term      String          @unique @db.VarChar(64)
+  matchMode BannedWordMatch @default(WHOLE_WORD) @map("match_mode")
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("banned_words")
+}
+
+// ---------- 3.9 İşletim ----------
+
+model OpsAlertState {
+  alertKey        String    @id @map("alert_key") @db.VarChar(32)
+  isActive        Boolean   @default(false) @map("is_active")
+  lastValue       Decimal?  @map("last_value") @db.Decimal(6, 2)
+  lastTriggeredAt DateTime? @map("last_triggered_at") @db.Timestamptz(3)
+  updatedAt       DateTime  @default(now()) @map("updated_at") @db.Timestamptz(3)
+
+  @@map("ops_alert_states")
+}
+
+model OpsAlertEvent {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  alertKey         String    @map("alert_key") @db.VarChar(32)
+  value            Decimal?  @db.Decimal(6, 2)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  ownerEmailSentAt DateTime? @map("owner_email_sent_at") @db.Timestamptz(3)
+
+  @@index([createdAt(sort: Desc), id(sort: Desc)], map: "ops_alert_events_created_idx")
+  @@map("ops_alert_events")
+}
+
+model OpsDailyMeasurement {
+  day             DateTime @id @db.Date
+  diskUsedPercent Decimal  @map("disk_used_percent") @db.Decimal(5, 2)
+  mediaTotalBytes BigInt   @map("media_total_bytes")
+  mediaShareBytes BigInt   @map("media_share_bytes")
+  dbSizeBytes     BigInt?  @map("db_size_bytes")
+  measuredAt      DateTime @default(now()) @map("measured_at") @db.Timestamptz(3)
+
+  @@map("ops_daily_measurements")
+}
+
+model OpsDailyCounter {
+  day        DateTime @db.Date
+  counterKey String   @map("counter_key") @db.VarChar(48)
+  count      Int      @default(0)
+
+  @@id([day, counterKey])
+  @@map("ops_daily_counters")
+}
+
+model ClientError {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fingerprint     Bytes
+  message         String   @db.VarChar(500)
+  stack           String   @default("") @db.VarChar(6000)
+  appVersion      String   @map("app_version") @db.VarChar(32)
+  osVersion       String   @map("os_version") @db.VarChar(32)
+  screen          String   @db.VarChar(64)
+  occurrenceCount Int      @default(1) @map("occurrence_count")
+  firstSeenAt     DateTime @default(now()) @map("first_seen_at") @db.Timestamptz(3)
+  lastSeenAt      DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(3)
+
+  @@index([fingerprint, firstSeenAt(sort: Desc)], map: "client_errors_fingerprint_idx")
+  @@index([firstSeenAt], map: "client_errors_first_seen_idx")
+  @@map("client_errors")
+}

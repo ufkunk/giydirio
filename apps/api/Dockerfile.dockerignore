@@ -1,0 +1,28 @@
+# apps/api/Dockerfile'a özel derleme bağlamı dışlamaları (BuildKit: <Dockerfile>.dockerignore).
+# Bağlam kombin deposunun köküdür. Sahibi: devops.
+
+# Bağımlılıklar ve derleme çıktıları imajda yeniden üretilir (Windows'ta kurulan ikililer girmesin)
+**/node_modules
+**/dist
+**/coverage
+**/*.tsbuildinfo
+apps/api/src/generated
+
+# Gizli bilgiler: hiçbir .env imaja girmez (env.example girebilir, zararsız)
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+
+# İmajla ilgisi olmayanlar
+.git
+.github
+infra
+apps/mobile/*
+!apps/mobile/package.json
+**/*.log
+**/.DS_Store
+**/Thumbs.db
+.vscode
+.idea
+tmp

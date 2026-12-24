@@ -1,0 +1,243 @@
+# Giydirio (kombin) CI. Sahibi: devops (Megumi Fushiguro). Mimari 2.1, 3.7; plan K3.
+#
+# İşler:
+#   check  -> npm ci, typecheck, lint, format:check, migration, test (KOMBIN_REQUIRE_DB=1), api build.
+#             node:22-bookworm-slim konteynerinde (üretim imajıyla aynı taban) ve kendi postgres:16-alpine
+#             servisiyle koşar; servis iş bitince silinir, dışarıya portu açılmaz.
+#   docker -> apps/api/Dockerfile'ın runtime (kombin-api) ve migrate (kombin-migrate) aşamalarını derler,
+#             üretim ayarlarıyla (NODE_ENV=production, salt okunur kök, uid 1000, yetkisiz) kısa bir
+#             duman testi yapar: migrate -> api sağlık (GET /api/health = 200) -> cli check -> worker açılış.
+#
+# Actions dakika kotası (S-178; Tomodachi ve oyunla ortak 2.000 dk/ay, ücretli kullanım açılmaz):
+#   - Yalnız Linux. iOS/Android derlemeleri GitHub'da değil EAS'tadır (mimari 8.2).
+#   - Mobil lisans listesi denetimi (JDK + Android SDK + Gradle) burada DEĞİL, mobile-licenses.yml'de; yalnız
+#     bağımlılık listesini değiştiren dosyalarda koşar.
+#   - main'e push'ta CI'ı Deploy (deploy.yml) `workflow_call` ile çağırır (O1). Buradaki `push` tetiği
+#     yalnız Deploy'un YAYINLAMADIĞI mobil kod içindir (apps/mobile/**; mobil testler main'de de koşsun).
+#     Hem mobil hem API'ye dokunan bir push'ta CI iki kez koşar (biri Deploy içinde); kabul edildi.
+#   - Diğer dallar PR üzerinden (PR açıkken push + pull_request aynı kodu iki kez test etmesin).
+#     PR'sız bir dalı denemek için Actions -> CI -> Run workflow.
+#   - Yalnız Markdown değişen PR CI başlatmaz (paths-ignore). Not: Markdown biçimi (prettier)
+#     bu yüzden bir sonraki kod değişikliğinde denetlenir.
+#   - concurrency (iş düzeyinde): PR/elle CI'da aynı ref'in yeni çalışması eskisini iptal eder. Deploy'un
+#     çağırdığı CI'da `github` bağlamı çağıranındır (github.workflow = 'Deploy'): o çalışma kendi run_id'sine
+#     özel gruba girer ve iptal edilmez (aksi hâlde main'de elle başlatılan CI yayın CI'ını iptal ederdi).
+#     Tomodachi .github/workflows/ci.yml ile aynı düzen. Deploy'un adı değişirse burası da.
+#   - docker işi check geçmezse başlamaz.
+#
+# Belgeler (docs/kombin) bu depoda değildir: KOMBIN_REQUIRE_DOCS AYARLANMAZ, belge eşleşme testleri
+# (doc-sync) burada atlanır; o denetim Tomodachi çalışma alanında yerelde koşar.
+# Üçüncü parti aksiyon KULLANILMAZ: kod `git fetch` ile alınır, Node konteyner imajından gelir.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    # Yalnız Deploy'un yayınlamadığı mobil kod (deploy.yml on.push.paths ile tamamlayıcı).
+    paths:
+      - 'apps/mobile/**'
+      - '!apps/mobile/**/*.md'
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, lint, biçim, test, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: kombin-ci-check-${{ github.workflow == 'Deploy' && format('deploy-{0}', github.run_id) || github.ref }}
+      cancel-in-progress: ${{ github.workflow != 'Deploy' }}
+    container:
+      image: node:22-bookworm-slim
+    services:
+      postgres:
+        image: postgres:16-alpine
+        # Yalnız bu işe ait deneme veritabanı. Şifre gizli bilgi DEĞİLDİR (yerel compose'taki gibi deneme
+        # değeri). Locale sunucudakiyle aynı (şema A-25); ICU (tr-TR-x-icu) alpine imajında vardır.
+        env:
+          POSTGRES_USER: kombin
+          POSTGRES_PASSWORD: kombin_ci
+          POSTGRES_DB: kombin
+          POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C.UTF-8
+        options: >-
+          --health-cmd "pg_isready -U kombin -d kombin"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Şema entegrasyon testleri (K2) migration uygulanmış DATABASE_URL'i kullanır (her test ROLLBACK).
+      DATABASE_URL: postgresql://kombin:kombin_ci@postgres:5432/kombin
+      # API entegrasyon testleri bu veritabanını SİLİP yeniden kurar; ad `_test` ile bitmeli.
+      KOMBIN_TEST_DATABASE_URL: postgresql://kombin:kombin_ci@postgres:5432/kombin_test
+      # Veritabanı yoksa DB'li testler atlanmaz, koşu hata verir (sessiz geçiş yok).
+      KOMBIN_REQUIRE_DB: '1'
+      CHECKPOINT_DISABLE: '1'
+      NO_COLOR: '1'
+      npm_config_fund: 'false'
+      npm_config_audit: 'false'
+    steps:
+      - name: Sistem paketleri (git, openssl)
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates openssl > /dev/null
+          node --version
+
+      - name: Kodu al
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          # Kimlik bilgisi komut satırına ve .git/config'e yazılmaz (yalnız bu komutun ortamında).
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='commit %H'
+
+      - name: npm ci
+        run: npm ci
+
+      # typecheck/lint/test/build betiklerinin `pre*` adımları Prisma istemcisini kendisi üretir.
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Biçim (prettier)
+        run: npm run format:check
+
+      - name: Migration (DATABASE_URL)
+        run: npm run db:migrate:deploy -w @kombin/api
+
+      - name: Test
+        run: npm test
+
+      - name: Build (api + contract, üretim imajındaki derlemeyle aynı)
+        run: npm run build -w @kombin/api
+
+  docker:
+    name: Docker imajı + duman testi
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: kombin-ci-docker-${{ github.workflow == 'Deploy' && format('deploy-{0}', github.run_id) || github.ref }}
+      cancel-in-progress: ${{ github.workflow != 'Deploy' }}
+    env:
+      DOCKER_BUILDKIT: '1'
+    steps:
+      - name: Kodu al
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='commit %H'
+
+      - name: İmajları derle (runtime, migrate)
+        run: |
+          set -eu
+          docker build -f apps/api/Dockerfile --target runtime -t kombin-api:ci .
+          docker build -f apps/api/Dockerfile --target migrate -t kombin-migrate:ci .
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' 'kombin-*'
+
+      - name: Duman testi (üretim ayarlarıyla)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Deneme veritabanı şifresi ve anahtarlar bu koşuda rastgele üretilir; hiçbir yere yazılmaz.
+          pg_pass=$(openssl rand -hex 16)
+          echo "::add-mask::$pg_pass"
+          db_url="postgresql://kombin:${pg_pass}@kombin-postgres:5432/kombin"
+          env_file="$RUNNER_TEMP/kombin.env"
+          umask 077
+          {
+            echo "NODE_ENV=production"
+            echo "DATABASE_URL=$db_url"
+            echo "KOMBIN_DOMAIN=kombin.test"
+            echo "TRUST_PROXY=172.30.20.10"
+            echo "KOMBIN_SUPPORT_EMAIL=destek@kombin.test"
+            # Üretimde zorunlu (config.ts: brevo | disabled; console reddedilir). Duman testi e-posta göndermez.
+            echo "KOMBIN_EMAIL_TRANSPORT=disabled"
+            for k in KOMBIN_IP_HMAC_KEY KOMBIN_CODE_HMAC_KEY KOMBIN_EMAIL_BLOCK_HMAC_KEY; do
+              echo "$k=$(openssl rand -base64 48 | tr -d '\n')"
+            done
+          } > "$env_file"
+          # Üretim compose'unun verdiği kısıtlarla aynı (mimari 3.1).
+          harden=(--user 1000:1000 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges)
+
+          docker network create kombin-ci-net > /dev/null
+          docker run -d --name kombin-postgres --network kombin-ci-net \
+            -e POSTGRES_USER=kombin -e POSTGRES_PASSWORD="$pg_pass" -e POSTGRES_DB=kombin \
+            -e POSTGRES_INITDB_ARGS='--encoding=UTF8 --locale=C.UTF-8' \
+            --user 70:70 --cap-drop ALL --security-opt no-new-privileges \
+            postgres:16-alpine > /dev/null
+          for _ in $(seq 130); do
+            docker exec kombin-postgres pg_isready -U kombin -d kombin -h 127.0.0.1 > /dev/null 2>&1 && break
+            sleep 2
+          done
+          docker exec kombin-postgres pg_isready -U kombin -d kombin -h 127.0.0.1
+
+          echo "--- migrate"
+          docker run --rm --network kombin-ci-net "${harden[@]}" -e DATABASE_URL="$db_url" kombin-migrate:ci
+
+          echo "--- api"
+          docker run -d --name kombin-api --network kombin-ci-net "${harden[@]}" --env-file "$env_file" kombin-api:ci > /dev/null
+          status=starting
+          for _ in $(seq 130); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' kombin-api)
+            [ "$status" = healthy ] && break
+            [ "$(docker inspect -f '{{.State.Running}}' kombin-api)" = true ] || break
+            sleep 2
+          done
+          docker logs kombin-api 2>&1 | tail -n 20
+          if [ "$status" != healthy ]; then
+            echo "::error::kombin-api sağlıklı olmadı (durum: $status)"
+            exit 1
+          fi
+
+          echo "--- cli"
+          docker exec kombin-api node --conditions=kombin-dist dist/cli.js check
+
+          echo "--- worker"
+          docker run -d --name kombin-worker --network kombin-ci-net "${harden[@]}" --env-file "$env_file" \
+            --no-healthcheck kombin-api:ci node --conditions=kombin-dist dist/worker.js > /dev/null
+          # Log önce değişkene alınır (pipefail + `grep -q` erken çıkışı yanlış hata vermesin).
+          worker_log=''
+          for _ in $(seq 115); do
+            worker_log=$(docker logs kombin-worker 2>&1)
+            [[ "$worker_log" == *'Worker başladı'* ]] && break
+            [ "$(docker inspect -f '{{.State.Running}}' kombin-worker)" = true ] || break
+            sleep 2
+          done
+          printf '%s\n' "$worker_log" | tail -n 20
+          [[ "$worker_log" == *'Worker başladı'* ]] || { echo "::error::kombin-worker başlamadı"; exit 1; }
+          # SIGTERM'de düzgün kapanış (mimari 3.3: süren işler en çok 75 sn beklenir).
+          docker stop -t 90 kombin-worker > /dev/null
+          code=$(docker inspect -f '{{.State.ExitCode}}' kombin-worker)
+          [ "$code" = 0 ] || { echo "::error::kombin-worker SIGTERM'de $code ile çıktı"; exit 1; }
+
+      - name: Temizlik
+        if: always()
+        run: |
+          docker rm -f kombin-worker kombin-api kombin-postgres > /dev/null 2>&1 || true
+          docker network rm kombin-ci-net > /dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/kombin.env"

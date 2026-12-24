@@ -1,0 +1,21 @@
+# Giydirio (kombin) günlük yedek (tek seferlik iş). kombin-backup.timer tetikler.
+# Kurulum: docs/kombin/deploy.md "Yedek". Betik: /usr/local/sbin/kombin-backup (infra/backup/kombin-backup.sh).
+[Unit]
+Description=Giydirio (kombin) yedek (pg_dump + medya anlık görüntüsü)
+Requires=docker.service
+After=docker.service
+# Başarısızlık (betik hata koduyla çıktı, öldürüldü, zaman aşımı): durum dosyasına "basarisiz" + journal'a
+# err düzeyinde satır. Durum: /var/lib/kombin-backup/durum (docs/kombin/deploy.md "Yedek").
+OnFailure=kombin-backup-failed.service
+
+[Service]
+Type=oneshot
+# Ayarlar (şifre İÇERMEZ). Varsayılanlar betikte: /var/backups/kombin, 7 gün.
+# Environment=KOMBIN_BACKUP_DIR=/var/backups/kombin
+# Environment=KOMBIN_BACKUP_KEEP_DAYS=7
+ExecStart=/usr/local/sbin/kombin-backup
+UMask=0077
+# Uygulamayı (Tomodachi dahil) yavaşlatmasın.
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=2h

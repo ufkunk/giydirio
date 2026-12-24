@@ -1,0 +1,20 @@
+# İmza ve mağaza gizli bilgileri repoya girmez (EAS'ta / kullanıcının şifre yöneticisinde durur).
+*.jks
+*.keystore
+*.p8
+*.p12
+*.mobileprovision
+credentials.json
+google-services.json
+GoogleService-Info.plist
+# Play Console hizmet hesabı anahtarı (EAS Submit). Anahtar EAS'ta saklanır (eas credentials);
+# yanlışlıkla buraya indirilirse repoya girmesin.
+*service-account*.json
+.secrets/
+
+# Mağaza derleme çıktıları (16 KB denetimi için indirilen AAB/APK)
+*.aab
+*.apk
+
+# `expo export` çıktısı
+dist/

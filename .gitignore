@@ -1,0 +1,33 @@
+# Bağımlılıklar ve derleme çıktıları
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Prisma istemcisi: `npm run prisma:generate -w @kombin/api` üretir (typecheck/lint/test/build
+# betikleri kendisi çalıştırır)
+apps/api/src/generated/
+
+# Gizli bilgiler: yalnız şifresiz örnek dosyalar (env.example) repoya girer
+.env
+.env.*
+*.pem
+*.key
+
+# Expo / React Native (apps/mobile, M1)
+.expo/
+.expo-shared/
+web-build/
+ios/
+android/
+
+# Günlük ve geçici dosyalar
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+tmp/
+.vitest/

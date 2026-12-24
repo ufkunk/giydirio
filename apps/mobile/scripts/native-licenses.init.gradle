@@ -1,0 +1,92 @@
+// Giydirio yerel (Android/Gradle) kütüphane lisans taraması için Gradle init betiği
+// (KOMBIN-YASAL-06, Y1b, M6c Ö-3). `scripts/scan-native-licenses.mjs` çağırır:
+//
+//   ./gradlew --no-daemon --no-configuration-cache -I <bu dosya> :app:kombinNativeLicenseReport \
+//     -PkombinNativeReport=<çıktı.json> [-PkombinNativeConfiguration=releaseRuntimeClasspath]
+//
+// Yalnız okur: derleme dosyalarını değiştirmez, `:app`'e tek bir görev ekler. Görev, uygulamanın
+// yayın derlemesine giren bağımlılık grafiğini (`releaseRuntimeClasspath`) çözer; her dış Maven
+// modülü için POM'u, üst POM zincirini ve yapıtı (aar/jar) Gradle önbelleğine indirip yollarını
+// JSON olarak yazar. Lisans kararı burada verilmez (Node tarafı, `native-licenses-lib.mjs`).
+// Proje bağımlılıkları (`project(':expo-image')` gibi autolinking modülleri) npm paketidir, JS
+// listesinde zaten vardır; raporda yer almaz.
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+gradle.allprojects { p ->
+  if (p.path != ':app') return
+  p.tasks.register('kombinNativeLicenseReport') {
+    group = 'verification'
+    description = 'Yayın bağımlılıklarının POM ve yapıt yollarını lisans taraması için yazar.'
+    doLast {
+      def outPath = p.findProperty('kombinNativeReport')
+      if (!outPath) throw new GradleException('-PkombinNativeReport=<dosya> verilmedi.')
+      String configName = (p.findProperty('kombinNativeConfiguration') ?: 'releaseRuntimeClasspath').toString()
+      def graph = p.configurations.getByName(configName).incoming.resolutionResult
+      List<String> unresolved = []
+      graph.allDependencies.each { dep ->
+        if (dep instanceof UnresolvedDependencyResult) {
+          unresolved << (dep.requested.displayName + ': ' + dep.failure.message).toString()
+        }
+      }
+      def ids = graph.allComponents.collect { it.id }.findAll { it instanceof ModuleComponentIdentifier }
+
+      // Tek dosya: geçişsiz, yalnız istenen uzantı ("artifact-only" gösterim); bulunamazsa null.
+      def fetch = { String notation ->
+        def detached = p.configurations.detachedConfiguration(p.dependencies.create(notation))
+        detached.transitive = false
+        def files = detached.incoming.artifactView { lenient(true) }.files.files
+        files.isEmpty() ? null : files.iterator().next()
+      }
+      def stripComments = { File f -> f.getText('UTF-8').replaceAll('(?s)<!--.*?-->', '') }
+      def tag = { String xml, String name ->
+        def m = (xml =~ ('(?s)<' + name + '>\\s*(.*?)\\s*</' + name + '>'))
+        m.find() ? m.group(1) : null
+      }
+
+      def components = ids.collect { ModuleComponentIdentifier id ->
+        String coordinate = "${id.group}:${id.module}:${id.version}".toString()
+        File pom = fetch(coordinate + '@pom')
+        List<String> parents = []
+        Set<String> seen = [coordinate] as Set
+        File current = pom
+        while (current != null) {
+          String parentXml = tag(stripComments(current), 'parent')
+          if (parentXml == null) break
+          String parentCoordinate = [tag(parentXml, 'groupId'), tag(parentXml, 'artifactId'), tag(parentXml, 'version')].join(':')
+          if (!seen.add(parentCoordinate)) break
+          current = fetch(parentCoordinate + '@pom')
+          if (current != null) parents << current.absolutePath
+          else unresolved << (parentCoordinate + '@pom (' + coordinate + ' üst POM)').toString()
+        }
+        String packaging = (pom != null ? tag(stripComments(pom), 'packaging') : null) ?: 'jar'
+        File artifact = null
+        if (packaging != 'pom') {
+          String first = packaging == 'aar' ? 'aar' : 'jar'
+          String second = first == 'aar' ? 'jar' : 'aar'
+          artifact = fetch(coordinate + '@' + first) ?: fetch(coordinate + '@' + second)
+        }
+        [
+          coordinate: coordinate,
+          pom: pom?.absolutePath,
+          parents: parents,
+          packaging: packaging,
+          artifact: artifact?.absolutePath,
+        ]
+      }
+
+      File outFile = new File(outPath.toString())
+      outFile.parentFile?.mkdirs()
+      def report = [
+        format: 1,
+        configuration: configName,
+        gradleVersion: p.gradle.gradleVersion,
+        components: components,
+        unresolved: unresolved,
+      ]
+      outFile.setText(JsonOutput.prettyPrint(JsonOutput.toJson(report)), 'UTF-8')
+      logger.lifecycle("Yerel lisans raporu: ${components.size()} modül -> ${outFile}")
+    }
+  }
+}

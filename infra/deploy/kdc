@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# kdc: Giydirio (kombin) üretim compose kısayolu (sunucuda elle komutlar için). Sahibi: devops.
+# Kurulum: kombin-server-setup.sh -> /usr/local/sbin/kdc (root, 755). Kullanım (root): sudo kdc ps
+#
+# Çalışan sürümü /opt/kombin/release.env'den alır (yayın betiği yazar; gizli değil). Böylece elle
+# verilen komut her zaman yayının kurduğu imajla çalışır, KOMBIN_VERSION elle yazılmaz.
+# Örnekler:
+#   sudo kdc ps
+#   sudo kdc logs --tail 50 kombin-api kombin-worker      # kişisel veri içerebilir: paylaşma
+#   sudo kdc exec kombin-api node --conditions=kombin-dist dist/cli.js check
+# YAPMA: `kdc down -v` (volume'leri, yani bütün Kombin verisini siler).
+set -euo pipefail
+readonly APP_DIR=/opt/kombin
+[[ $EUID -eq 0 ]] || {
+  echo "root olarak çalıştır: sudo kdc $*" >&2
+  exit 2
+}
+[[ -f $APP_DIR/release.env ]] || {
+  echo "$APP_DIR/release.env yok: henüz yayın yapılmamış (docs/kombin/deploy.md -> İlk yayın)" >&2
+  exit 2
+}
+exec docker compose --project-directory "$APP_DIR" -f "$APP_DIR/docker-compose.prod.yml" \
+  --env-file "$APP_DIR/.env" --env-file "$APP_DIR/release.env" "$@"

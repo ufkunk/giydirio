@@ -1,0 +1,13 @@
+# Yalnız saklama süresi dolan Kombin yedeklerini siler (yedek almaz). kombin-backup-prune.timer saatlik tetikler.
+# Amaç: hiçbir yedeğin 7 günden uzun yaşamaması (silinen veriler yedeklerden 7 gün içinde düşer;
+# yedekleme arızasında en yeni geçerli yedek korunduğu için bu süre uzayabilir, karar 54).
+[Unit]
+Description=Giydirio (kombin) eski yedek temizliği
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kombin-backup --prune-only
+UMask=0077
+Nice=15
+# Çıkış 3 = o an yedek, geri yükleme veya yayın geçişi sürüyor (kilit); bir sonraki saatte yeniden dener.
+SuccessExitStatus=3

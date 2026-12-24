@@ -1,0 +1,11 @@
+# Giydirio (kombin) yedeği başarısız olunca (kombin-backup.service OnFailure=) çalışır. Betik kendisi de
+# sonucu yazar; bu birim betiğin öldürüldüğü / zaman aşımına uğradığı durumları da kapsar.
+# Durum dosyası: /var/lib/kombin-backup/durum (gizli bilgi yok; panel/yönetici SSH ile okur).
+# Kurulum: kombin-server-setup.sh (docs/kombin/deploy.md "Yedek").
+[Unit]
+Description=Giydirio (kombin) yedek basarisizlik isareti
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kombin-backup --mark-failed
+ExecStart=/usr/bin/logger -p user.err -t kombin-yedek "Giydirio yedegi BASARISIZ (journalctl -u kombin-backup.service)"

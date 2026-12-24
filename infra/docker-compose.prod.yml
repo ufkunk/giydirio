@@ -1,0 +1,216 @@
+# Giydirio (teknik ad kombin) - ÜRETİM compose dosyası. Sahibi: devops (Megumi Fushiguro).
+# Kaynak: docs/kombin/architecture.md 3.1-3.7; kurulum ve yayın: docs/kombin/deploy.md.
+#
+# BU DOSYA SUNUCUDA SABİTTİR (mimari 3.7 madde 1): /opt/kombin/docker-compose.prod.yml, root sahipli, 644.
+# Sunucuya Actions değil, kullanıcı onaylı kurulum/bakım adımı kopyalar. Yayın paketi yalnız imaj taşır;
+# bu dosyanın değişmesi yayın değil, sunucu bakımıdır. Yayın betiği (kombin-deploy) `up`'tan önce bu
+# dosyanın çözülmüş hâlinde tehlikeli anahtarları (privileged, docker.sock, host ağı/pid, cap_add,
+# devices, bind bağlama ...) arar; bulursa durur.
+#
+# Kullanım (sunucuda, root; elle komutlar için `kdc` kısayolu docs/kombin/deploy.md "Komut kısayolu"):
+#   kdc ps
+#   kdc exec kombin-api node --conditions=kombin-dist dist/cli.js check
+# KOMBIN_VERSION .env'de YAZILMAZ: yayın betiği verir ve /opt/kombin/release.env'e yazar (gizli değil).
+#
+# Ayrım (KOMBIN-NFR-06): Tomodachi'nin .env'i, volume'leri ve backend/edge ağları burada YOKTUR. Dış
+# dünyaya port açılmaz; tek giriş Tomodachi Caddy'sinin katıldığı kombin_ingress dış ağıdır.
+# Gizli değerler yalnız /opt/kombin/.env'dedir (root, 600); örnek: infra/env.prod.example + kök env.example.
+
+name: kombin-prod
+
+# Log: servis başına en çok 3 x 10 MB (mimari 3.1).
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: '10m'
+    max-file: '3'
+
+# Yetkisiz çalışma (mimari 3.1, 3.7 madde 5): imajın kullanıcısına güvenilmez, uid 1000 verilir.
+x-hardening: &hardening
+  user: '1000:1000'
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+# api ve worker AYNI imaj ve AYNI ortam (mimari 3.1). Uygulama değişkenleri .env'den; aşağıdaki
+# `environment` aynı adlı değerleri ezer (türetilmiş/sabit değerler tek yerden gelsin).
+x-app: &app
+  <<: *hardening
+  image: kombin-api:${KOMBIN_VERSION:?KOMBIN_VERSION yayın betiği verir (/opt/kombin/release.env)}
+  # İmaj sunucuda derlenmez ve hiçbir kayıt deposundan çekilmez; yalnız yayının yüklediği etiket.
+  pull_policy: never
+  restart: unless-stopped
+  logging: *logging
+  init: true
+  env_file:
+    - path: .env
+      required: true
+  environment:
+    NODE_ENV: production
+    HOST: 0.0.0.0
+    PORT: 3000
+    KOMBIN_MEDIA_DIR: /data/media
+    # Şifre URL içinde geçer: yalnız harf/rakam (`openssl rand -hex 32`).
+    DATABASE_URL: postgresql://${KOMBIN_POSTGRES_USER:-kombin}:${KOMBIN_POSTGRES_PASSWORD:?KOMBIN_POSTGRES_PASSWORD .env içinde zorunlu}@kombin-postgres:5432/${KOMBIN_POSTGRES_DB:-kombin}
+    # API'ye yalnız Tomodachi Caddy'si bağlanır; kombin_ingress'teki IP'si sabittir (mimari 3.1).
+    TRUST_PROXY: ${KOMBIN_CADDY_IP:-172.30.20.10}
+    # Postgres şifresi uygulamaya ayrıca gerekmez (DATABASE_URL içinde); env_file'dan gelen değer boşla ezilir.
+    KOMBIN_POSTGRES_PASSWORD: ''
+  volumes:
+    - kombin_media:/data/media
+
+services:
+  kombin-postgres:
+    # Etiket Tomodachi'nin Postgres'iyle ortaktır (sunucuda tek yerel imaj). Digest sabitleme açık iş:
+    # docs/kombin/deploy.md "İmaj digest'leri". Etiket 16'da kaldığı için güncelleme yalnız küçük sürümdür.
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *logging
+    # İstisna (mimari 3.1): imajın kendi kullanıcısı (alpine'da postgres = 70). Boş adlandırılmış volume
+    # imajdaki veri klasörünün sahipliğini (70) aldığı için initdb root olmadan çalışır (yerelde denendi).
+    user: '70:70'
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${KOMBIN_POSTGRES_USER:-kombin}
+      POSTGRES_PASSWORD: ${KOMBIN_POSTGRES_PASSWORD:?KOMBIN_POSTGRES_PASSWORD .env içinde zorunlu}
+      POSTGRES_DB: ${KOMBIN_POSTGRES_DB:-kombin}
+      # Şema A-25: locale C.UTF-8; Türkçe sıralama COLLATE "tr-TR-x-icu" (ICU zorunlu, sağlık ucu denetler).
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C.UTF-8'
+    # Mimari 3.2 başlangıç ayarları (ölçülecek; docs/kombin/deploy.md "Ölçüm planı").
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=40
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=192MB
+    # Port YOK: yalnız kombin_backend.
+    volumes:
+      - kombin_postgres_data:/var/lib/postgresql/data
+    networks:
+      - kombin_backend
+    shm_size: 64m
+    # Mimari 3.3: memswap_limit = mem_limit (Kombin hiç swap kullanmaz), cpu_shares 512 (Tomodachi 1024),
+    # oom_score_adj pozitif (genel OOM'da önce Kombin seçilir).
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    cpu_shares: 512
+    oom_score_adj: 300
+    pids_limit: 128
+    stop_grace_period: 60s
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # Tek seferlik: `prisma migrate deploy`, sonra çıkar. Yayın betiği önce bunu ayrı koşar
+  # (`run --rm --no-deps kombin-migrate`); başarısızsa api/worker'a dokunulmaz.
+  kombin-migrate:
+    <<: *hardening
+    image: kombin-migrate:${KOMBIN_VERSION:?KOMBIN_VERSION yayın betiği verir (/opt/kombin/release.env)}
+    pull_policy: never
+    restart: 'no'
+    logging: *logging
+    depends_on:
+      kombin-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${KOMBIN_POSTGRES_USER:-kombin}:${KOMBIN_POSTGRES_PASSWORD:?KOMBIN_POSTGRES_PASSWORD .env içinde zorunlu}@kombin-postgres:5432/${KOMBIN_POSTGRES_DB:-kombin}
+    networks:
+      - kombin_backend
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    cpu_shares: 512
+    oom_score_adj: 500
+    pids_limit: 128
+
+  kombin-api:
+    <<: *app
+    depends_on:
+      kombin-postgres:
+        condition: service_healthy
+      kombin-migrate:
+        condition: service_completed_successfully
+    # ingress: Caddy -> api. backend: postgres. egress: hava servisi (MET Norway) dış 443.
+    networks:
+      - kombin_ingress
+      - kombin_backend
+      - kombin_egress
+    mem_limit: 320m
+    memswap_limit: 320m
+    cpus: 0.75
+    cpu_shares: 512
+    oom_score_adj: 500
+    pids_limit: 256
+    stop_grace_period: 20s
+    # Sağlık denetimi imajdadır (HEALTHCHECK, GET /api/health: DB + ICU + zorunlu ayarlar). İç ağdan.
+
+  # pg-boss işleri (mimari 7.3): sharp, e-posta, zamanlı işler, disk ölçümü, moderasyon uyarıları.
+  kombin-worker:
+    <<: *app
+    command: ['node', '--conditions=kombin-dist', 'dist/worker.js']
+    depends_on:
+      kombin-postgres:
+        condition: service_healthy
+      kombin-migrate:
+        condition: service_completed_successfully
+    # backend: postgres. egress: e-posta servisi (Brevo) dış 443.
+    networks:
+      - kombin_backend
+      - kombin_egress
+    mem_limit: 384m
+    memswap_limit: 384m
+    cpus: 0.5
+    cpu_shares: 512
+    oom_score_adj: 600
+    pids_limit: 256
+    # Worker HTTP dinlemez: imajdaki api denetimi yerine veritabanı erişimi denetlenir.
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "const c=new (require('pg').Client)({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:3000});c.connect().then(()=>c.query('SELECT 1')).then(()=>c.end()).then(()=>process.exit(0),()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    # SIGTERM'de yeni iş almaz, süren işleri en çok 75 sn bekler (mimari 3.3).
+    stop_grace_period: 90s
+
+networks:
+  # Tomodachi Caddy'si <-> kombin-api. HİÇBİR compose projesine ait değildir (mimari 3.1): iki yayın
+  # betiği de `up`'tan önce yoksa oluşturur (internal, KOMBIN_INGRESS_SUBNET/_IP_RANGE), varsa denetler.
+  kombin_ingress:
+    name: kombin_ingress
+    external: true
+  # postgres <-> migrate/api/worker. Dış dünyaya çıkışı yoktur.
+  kombin_backend:
+    driver: bridge
+    internal: true
+  # api (hava servisi) ve worker (e-posta): dış HTTPS. Hedefler sabittir; kullanıcı URL'sine istek yok.
+  kombin_egress:
+    driver: bridge
+
+# Adlar sabit: yedek/geri yükleme betikleri bu adlarla bulur. Bunlar dışında volume ve bind bağlama YOKTUR.
+volumes:
+  kombin_postgres_data:
+    name: kombin_prod_postgres_data
+  kombin_media:
+    name: kombin_prod_media

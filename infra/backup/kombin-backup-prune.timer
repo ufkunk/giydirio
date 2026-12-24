@@ -1,0 +1,10 @@
+# Saat başı (10. dakika) eski Kombin yedeği temizliği (kombin-backup-prune.service).
+[Unit]
+Description=Giydirio (kombin) saatlik eski yedek temizliği
+
+[Timer]
+OnCalendar=*-*-* *:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

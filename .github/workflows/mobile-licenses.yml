@@ -1,0 +1,232 @@
+# Giydirio (kombin) mobil açık kaynak lisans kapısı (KOMBIN-YASAL-06, Y-09/Y-10; plan Y1b, M6c Ö-3).
+# Sahibi: devops (Megumi Fushiguro). Betikler: apps/mobile/scripts (Kinji Hakari). Belge: docs/kombin/deploy.md
+# "Mobil lisans kapısı".
+#
+# İşler:
+#   denetle -> (varsayılan) `npm ci`, lisans kütüphanesi birim testleri, JS listesi `licenses:check` (expo export +
+#              source map), yerel Android listesi `licenses:native:check` (expo prebuild + Gradle
+#              releaseRuntimeClasspath). İkisinden biri uyuşmazsa çıkış 1. Mağaza derlemesi (EAS, Android AAB)
+#              bu iş yeşil olmadan YAPILMAZ; ileride gelecek mobil yayın iş akışı bunu `workflow_call` ile çağırır.
+#   uret    -> yalnız elle (Actions -> Mobil lisanslar -> Run workflow -> islem = uret): iki listeyi yeniden üretir
+#              (`licenses` + `licenses:native`) ve `src/licenses/licenseData.json` + `nativeLicenseData.json`'u
+#              artifact olarak yükler. Bu iş commit ATMAZ (izin `contents: read`); dosyalar indirilip elle commit
+#              edilir (docs/kombin/deploy.md). nativeLicenseData.json'un android bölümü ilk kez böyle üretilir.
+#
+# Neden ci.yml'de değil: ayrı araç zinciri (JDK 17, Android SDK, Gradle; konteyner değil runner'ın kendisi) ve
+# daha uzun süre (~10-15 dk, ölçülecek). Yalnız bağımlılık listesini değiştirebilen dosyalarda koşar (aşağıda
+# `paths`); her mobil kod değişikliğinde koşsaydı kota (S-178) boşa giderdi.
+#
+# Kota ve tetik (S-178; Tomodachi ve oyunla ortak 2.000 dk/ay, ücretli kullanım açılmaz):
+#   - Yalnız Linux. push yalnız main'de, diğer dallar pull_request ile (aynı commit iki kez koşmasın).
+#   - concurrency: aynı ref'in yeni koşusu eskisini iptal eder; başka bir iş akışından çağrıldığında
+#     (`github.workflow` çağıranın adıdır) koşuya özel gruba girer ve iptal edilmez (ci.yml ile aynı düzen).
+#
+# Üçüncü parti aksiyon KULLANILMAZ: kod `git fetch`, Node 22 runner araç önbelleğinden (yoksa nodejs.org + SHA256),
+# JDK 17 runner'daki JAVA_HOME_17_X64, Android SDK runner'daki ANDROID_HOME. Tek istisna GitHub'ın kendi
+# actions/upload-artifact'i (rapor ve üretilen dosyaları indirmenin başka yolu yok); tam commit SHA'sına sabittir,
+# SHA Tomodachi game-release.yml ile aynıdır (`git ls-remote --tags` ile doğrulandı: v5.0.0).
+# Gradle/npm önbelleği tutulmaz (actions/cache aksiyon ister); her koşu bağımlılıkları yeniden indirir.
+# Gizli bilgi, EXPO_TOKEN veya imza anahtarı GEREKMEZ ve verilmez; iş ağdan yalnız paket/Maven indirir.
+name: Mobil lisanslar
+
+on:
+  push:
+    branches: [main]
+    # Bağımlılık listesini değiştirebilen dosyalar. Kök package.json `overrides` (react-native sürümü) taşır;
+    # app.json / app.config.* ve yerel config plugin'leri (plugins/) Gradle bağımlılığı ekleyebilir. pull_request listesi bununla AYNI tutulur.
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - 'apps/mobile/package.json'
+      - 'apps/mobile/app.json'
+      - 'apps/mobile/app.config.*'
+      - 'apps/mobile/plugins/**'
+      - 'apps/mobile/scripts/**'
+      - 'apps/mobile/src/licenses/**'
+      - '.github/workflows/mobile-licenses.yml'
+  pull_request:
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - 'apps/mobile/package.json'
+      - 'apps/mobile/app.json'
+      - 'apps/mobile/app.config.*'
+      - 'apps/mobile/plugins/**'
+      - 'apps/mobile/scripts/**'
+      - 'apps/mobile/src/licenses/**'
+      - '.github/workflows/mobile-licenses.yml'
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      islem:
+        description: 'denetle = iki lisans listesini denetle | uret = listeleri yeniden üret, artifact olarak indir (commit atmaz)'
+        type: choice
+        options: [denetle, uret]
+        default: denetle
+
+permissions:
+  contents: read
+
+env:
+  CI: '1'
+  EXPO_NO_TELEMETRY: '1'
+  NO_COLOR: '1'
+  npm_config_fund: 'false'
+  npm_config_audit: 'false'
+  # Node ana sürümü (kök package.json engines: >=22 <23). Runner önbelleğinde 22.x yoksa SABİT yedek sürüm
+  # indirilir (latest-v22.x değil: koşudan koşuya değişmesin). Yedek sürüm elle güncellenir; ana sürümü
+  # NODE_MAJOR ile aynı olmalı (adım denetler).
+  NODE_MAJOR: '22'
+  NODE_FALLBACK_VERSION: '22.14.0'
+
+jobs:
+  lisans:
+    name: Lisans listeleri (${{ inputs.islem == 'uret' && 'üret' || 'denetle' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    concurrency:
+      group: kombin-mobile-licenses-${{ github.workflow != 'Mobil lisanslar' && format('call-{0}', github.run_id) || format('{0}-{1}', github.ref, inputs.islem || 'denetle') }}
+      cancel-in-progress: ${{ github.workflow == 'Mobil lisanslar' }}
+    steps:
+      - name: Kodu al
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git init -q "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          # Kimlik bilgisi komut satırına ve .git/config'e yazılmaz (yalnız bu komutun ortamında).
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git fetch -q --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='commit %H'
+
+      # Runner imajı Node'un birkaç ana sürümünü /opt/hostedtoolcache altında hazır tutar (setup-node'un
+      # kullandığı önbellek; ana sürüm 22, ara sürüm runner imajına göre değişir). Yoksa sabit
+      # NODE_FALLBACK_VERSION tarball'u nodejs.org'dan indirilir ve aynı sürümün SHASUMS256.txt'siyle
+      # karşılaştırılır. Not: SHASUMS256.txt'nin GPG imzası (SHASUMS256.txt.sig) DOĞRULANMAZ; denetim yalnız
+      # indirmenin bozulmadığını gösterir, kaynağın güvencesi HTTPS (nodejs.org) ile sınırlıdır.
+      - name: Node 22
+        run: |
+          set -euo pipefail
+          d=$(ls -d /opt/hostedtoolcache/node/"$NODE_MAJOR".*/x64 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$d" ]; then
+            [[ $NODE_FALLBACK_VERSION =~ ^${NODE_MAJOR}\.[0-9]+\.[0-9]+$ ]] ||
+              { echo "::error::NODE_FALLBACK_VERSION ($NODE_FALLBACK_VERSION) ana surum $NODE_MAJOR degil"; exit 1; }
+            echo "::notice::Runner onbelleginde Node $NODE_MAJOR yok; sabit yedek surum $NODE_FALLBACK_VERSION indiriliyor."
+            base="https://nodejs.org/dist/v$NODE_FALLBACK_VERSION"
+            file="node-v$NODE_FALLBACK_VERSION-linux-x64.tar.xz"
+            sums=$(curl -fsSL --retry 3 "$base/SHASUMS256.txt")
+            printf '%s\n' "$sums" | awk -v f="$file" '$2 == f { n++ } END { exit n != 1 }' ||
+              { echo "::error::SHASUMS256.txt icinde $file yok"; exit 1; }
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "$base/$file"
+            (cd "$RUNNER_TEMP" && printf '%s\n' "$sums" | awk -v f="$file" '$2 == f' | sha256sum -c -)
+            mkdir -p "$RUNNER_TEMP/node"
+            tar -xJf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/node" --strip-components=1
+            rm -f "$RUNNER_TEMP/$file"
+            d="$RUNNER_TEMP/node"
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+          "$d/bin/node" --version
+          "$d/bin/node" -e 'if (process.versions.node.split(".")[0] !== process.env.NODE_MAJOR) process.exit(1)'
+
+      # React Native 0.88 Gradle eklentisi `jvmToolchain(17)` ve Java 17 uyumluluğu ister
+      # (node_modules/@react-native/gradle-plugin). Android SDK runner'da kurulu ve lisansları kabul edilmiş;
+      # NDK ve emülatör gerekmez (yalnız bağımlılık grafiği çözülür, derleme yapılmaz).
+      - name: JDK 17 ve Android SDK
+        run: |
+          set -eu
+          [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "$JAVA_HOME_17_X64/bin/java" ] ||
+            { echo "::error::Runner'da JDK 17 yok (JAVA_HOME_17_X64)"; exit 1; }
+          [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME" ] ||
+            { echo "::error::Runner'da Android SDK yok (ANDROID_HOME)"; exit 1; }
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          "$JAVA_HOME_17_X64/bin/java" -version 2>&1 | head -n 1
+          echo "ANDROID_HOME=$ANDROID_HOME"
+
+      - name: npm ci
+        run: npm ci
+
+      - name: Lisans kütüphanesi birim testleri
+        run: npm run test:licenses-lib -w @kombin/mobile
+
+      # ---- denetle ----
+      - name: JS lisans listesi (licenses:check)
+        id: js
+        if: inputs.islem != 'uret'
+        run: npm run licenses:check -w @kombin/mobile
+
+      # Yerel tarama JS listesini okur (npm'de sayılan modüller yerel listeye girmez). JS denetimi düşse de
+      # koşar: iki sonuç birlikte görünsün; JS listesi eskiyse önce o düzeltilir.
+      - name: Yerel Android lisans listesi (licenses:native:check)
+        id: native
+        if: inputs.islem != 'uret' && !cancelled() && (steps.js.outcome == 'success' || steps.js.outcome == 'failure')
+        run: npm run licenses:native:check -w @kombin/mobile
+
+      - name: Sonuç özeti
+        if: inputs.islem != 'uret' && !cancelled()
+        env:
+          JS: ${{ steps.js.outcome }}
+          NATIVE: ${{ steps.native.outcome }}
+        run: |
+          {
+            echo "### Mobil lisans kapısı"
+            echo "- JS listesi (licenseData.json): \`$JS\`"
+            echo "- Yerel Android listesi (nativeLicenseData.json android): \`$NATIVE\`"
+            echo "- iOS yerel listesi: henüz yok (S-255); iOS mağaza derlemesi bu kapıdan geçemez."
+            if [ "$JS" != success ] || [ "$NATIVE" != success ]; then
+              echo
+              echo "Uyuşmazlık: Actions -> Mobil lisanslar -> Run workflow -> islem = uret; çıkan dosyaları indirip commit et (docs/kombin/deploy.md \"Mobil lisans kapısı\")."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Gradle raporunu sakla (hata olursa)
+        if: inputs.islem != 'uret' && failure()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: native-license-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/mobile/dist/native-license-scan/android-report.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ---- uret (yalnız elle) ----
+      - name: Listeleri üret (licenses + licenses:native)
+        if: inputs.islem == 'uret'
+        run: |
+          set -eu
+          npm run licenses -w @kombin/mobile
+          npm run licenses:native -w @kombin/mobile
+          echo "--- depodakiyle fark"
+          git status --short -- apps/mobile/src/licenses
+          git diff --stat -- apps/mobile/src/licenses
+          {
+            echo "### Lisans listeleri üretildi (\`${GITHUB_SHA:0:12}\`)"
+            echo '```'
+            git diff --stat -- apps/mobile/src/licenses
+            echo '```'
+            echo "Artifact \`kombin-license-data-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT\` içindeki iki dosyayı \`apps/mobile/src/licenses/\` altına koy, gözden geçir, commit et."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Üretilen dosyaları yükle
+        if: inputs.islem == 'uret'
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          # Ada deneme numarası eklenir: "Re-run" aynı adla yüklemeye çalışıp 409 (çakışma) almasın.
+          name: kombin-license-data-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            apps/mobile/src/licenses/licenseData.json
+            apps/mobile/src/licenses/nativeLicenseData.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Gradle raporunu sakla (üretim hatası)
+        if: inputs.islem == 'uret' && failure()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: native-license-scan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/mobile/dist/native-license-scan/android-report.json
+          if-no-files-found: ignore
+          retention-days: 7

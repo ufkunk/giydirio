@@ -1,0 +1,183 @@
+# Giydirio (kombin) - YALNIZ YEREL GELİŞTİRME ortamı. Sahibi: devops (Megumi Fushiguro).
+# Üretim dosyası ayrıdır: infra/docker-compose.prod.yml (O1; sunucuda sabit, mimari 3.7).
+#
+# Kullanım (kombin deposunun kökünden):
+#   docker compose -f infra/docker-compose.dev.yml up -d --build    # postgres + migrate + api + worker
+#   docker compose -f infra/docker-compose.dev.yml up -d kombin-postgres   # yalnız veritabanı
+#   docker compose -f infra/docker-compose.dev.yml exec kombin-api \
+#     node --conditions=kombin-dist dist/cli.js check               # sunucu komutları (sözleşme 19.1)
+#   docker compose -f infra/docker-compose.dev.yml down             # durdur (veri kalır)
+# Ayrıntı: README.md "Docker ile yerel çalıştırma".
+#
+# api/worker üretimdeki imajın AYNISIDIR (apps/api/Dockerfile `runtime`), migration ayrı `migrate`
+# imajıyla tek seferlik çalışır (mimari 3.1). Kod değişince imaj yeniden derlenir
+# (`up -d --build` ya da `docker compose ... watch`). Anında yeniden yükleme için API'yi ana makinede
+# `npm run dev -w @kombin/api` ile çalıştırıp yalnız kombin-postgres'i buradan kullanın.
+#
+# GİZLİ BİLGİ YOKTUR. Aşağıdaki ${AD:-varsayılan} değerleri yalnız yerel denemeler içindir ve
+# herkesçe bilinir. Değiştirmek için bu klasörde (git'e girmeyen) infra/.env dosyasına yazın; Compose
+# o dosyayı kendiliğinden okur. Anahtar varsayılanları "dev-only" içerir: NODE_ENV=production iken
+# yapılandırma doğrulaması (apps/api/src/config.ts) onları yer tutucu sayıp reddeder.
+#
+# Portlar yalnız bu bilgisayara (127.0.0.1) açılır. Varsayılanlar Tomodachi'yle (3000, 5173, 5432) ve
+# elle açılmış kombin-pg-dev konteyneriyle (5433) çakışmaz.
+
+name: kombin-dev
+
+x-db: &db
+  POSTGRES_USER: ${KOMBIN_POSTGRES_USER:-kombin}
+  POSTGRES_PASSWORD: ${KOMBIN_POSTGRES_PASSWORD:-kombin_dev}
+  POSTGRES_DB: ${KOMBIN_POSTGRES_DB:-kombin}
+
+# api ve worker aynı ortam değişkenlerini kullanır (tek yerde).
+x-app-env: &app-env
+  NODE_ENV: development
+  LOG_LEVEL: ${KOMBIN_LOG_LEVEL:-debug}
+  DATABASE_URL: postgresql://${KOMBIN_POSTGRES_USER:-kombin}:${KOMBIN_POSTGRES_PASSWORD:-kombin_dev}@kombin-postgres:5432/${KOMBIN_POSTGRES_DB:-kombin}
+  KOMBIN_DOMAIN: ${KOMBIN_DOMAIN:-localhost}
+  # Yerelde vekil (Caddy) yoktur; ana makineden gelen istekler Docker ağ geçidinden gelir ve güvenilmez.
+  TRUST_PROXY: ${TRUST_PROXY:-loopback}
+  # YALNIZ YEREL. Her biri farklı ve en az 32 karakter olmalı (config.ts).
+  KOMBIN_IP_HMAC_KEY: ${KOMBIN_IP_HMAC_KEY:-dev-only-kombin-ip-hmac-key-not-for-production}
+  KOMBIN_CODE_HMAC_KEY: ${KOMBIN_CODE_HMAC_KEY:-dev-only-kombin-code-hmac-key-not-for-production}
+  KOMBIN_EMAIL_BLOCK_HMAC_KEY: ${KOMBIN_EMAIL_BLOCK_HMAC_KEY:-dev-only-kombin-email-block-key-not-for-production}
+  KOMBIN_PANEL_KEY: ${KOMBIN_PANEL_KEY:-}
+  # Boşken sağlık ucu 503 döner (mimari 4.6); yerelde .test uzantılı (hiçbir yere gitmeyen) adres.
+  KOMBIN_SUPPORT_EMAIL: ${KOMBIN_SUPPORT_EMAIL:-destek@kombin.test}
+  KOMBIN_MIN_APP_VERSION: ${KOMBIN_MIN_APP_VERSION:-0.0.0}
+  # Yerelde e-posta gönderilmez: console, e-postayı (kod dahil) worker çıktısına yazar. Üretimde
+  # brevo ya da disabled zorunludur (config.ts console'u reddeder).
+  KOMBIN_EMAIL_TRANSPORT: ${KOMBIN_EMAIL_TRANSPORT:-console}
+  # api ve worker AYNI volume'ü paylaşır (uploads/, tmp/, items/, cutouts/, shares/, copies/; taşıma rename).
+  KOMBIN_MEDIA_DIR: /data/media
+  KOMBIN_WEATHER_UPSTREAM_PER_SEC: ${KOMBIN_WEATHER_UPSTREAM_PER_SEC:-10}
+  KOMBIN_WEATHER_UPSTREAM_PER_MIN: ${KOMBIN_WEATHER_UPSTREAM_PER_MIN:-300}
+  KOMBIN_WEATHER_CONTACT: ${KOMBIN_WEATHER_CONTACT:-}
+
+# Konteyner sertleştirmesi üretimdekiyle aynı (mimari 3.1): salt okunur kök, /tmp tmpfs, yetki yok.
+# Yerelde de açık tutulur ki salt okunur kökte yazmaya çalışan kod burada yakalansın.
+x-hardening: &hardening
+  user: '1000:1000'
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+x-build: &build
+  context: ..
+  dockerfile: apps/api/Dockerfile
+
+services:
+  kombin-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    # Mimari 3.1: imajın kendi kullanıcısı (alpine'da postgres = 70), yetkisiz. Boş adlandırılmış
+    # volume imajdaki veri klasörünün sahipliğini (70) aldığı için initdb root olmadan çalışır.
+    user: '70:70'
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      <<: *db
+      # Şema A-25: locale açıkça C.UTF-8 (sıralama bayt sırası; Türkçe sıralama COLLATE "tr-TR-x-icu"
+      # ile, ICU denetimi migration'da). Yalnız volume ilk oluşturulurken uygulanır.
+      POSTGRES_INITDB_ARGS: '--encoding=UTF8 --locale=C.UTF-8'
+    ports:
+      - '127.0.0.1:${KOMBIN_POSTGRES_PORT:-5434}:5432'
+    volumes:
+      - kombin_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # Tek seferlik: `prisma migrate deploy`, sonra çıkar (mimari 3.1 kombin-migrate).
+  kombin-migrate:
+    build:
+      <<: *build
+      target: migrate
+    image: kombin-migrate:dev
+    <<: *hardening
+    restart: 'no'
+    depends_on:
+      kombin-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${KOMBIN_POSTGRES_USER:-kombin}:${KOMBIN_POSTGRES_PASSWORD:-kombin_dev}@kombin-postgres:5432/${KOMBIN_POSTGRES_DB:-kombin}
+
+  kombin-api:
+    build:
+      <<: *build
+      target: runtime
+    image: kombin-api:dev
+    <<: *hardening
+    restart: unless-stopped
+    depends_on:
+      kombin-postgres:
+        condition: service_healthy
+      kombin-migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-env
+      HOST: 0.0.0.0
+      PORT: 3000
+    ports:
+      - '127.0.0.1:${KOMBIN_API_PORT:-3100}:3000'
+    volumes:
+      - kombin_media:/data/media
+    # Sağlık denetimi imajda tanımlıdır (HEALTHCHECK, GET /api/health); yerelde ilk açılış için süre uzun.
+    healthcheck:
+      start_period: 60s
+    develop:
+      watch:
+        - action: rebuild
+          path: ../apps/api/src
+        - action: rebuild
+          path: ../packages/contract/src
+        - action: rebuild
+          path: ../apps/api/package.json
+        - action: rebuild
+          path: ../package-lock.json
+
+  kombin-worker:
+    build:
+      <<: *build
+      target: runtime
+    image: kombin-api:dev
+    <<: *hardening
+    restart: unless-stopped
+    depends_on:
+      kombin-postgres:
+        condition: service_healthy
+      kombin-migrate:
+        condition: service_completed_successfully
+    command: ['node', '--conditions=kombin-dist', 'dist/worker.js']
+    environment:
+      <<: *app-env
+    volumes:
+      - kombin_media:/data/media
+    # Worker HTTP dinlemez; imajdaki api denetimi yerine veritabanına erişim denetlenir. Worker süreci
+    # konteynerin ana sürecidir (ölürse konteyner durur). `up --wait` bu denetimi bekler.
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "const c=new (require('pg').Client)({connectionString:process.env.DATABASE_URL,connectionTimeoutMillis:3000});c.connect().then(()=>c.query('SELECT 1')).then(()=>c.end()).then(()=>process.exit(0),()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
+    # Worker SIGTERM'de yeni iş almaz, süren işleri en çok 75 sn bekler (mimari 3.3).
+    stop_grace_period: 90s
+
+volumes:
+  kombin_postgres_data:
+  kombin_media:
