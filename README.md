@@ -53,7 +53,7 @@ Docker Desktop yeterlidir; `.env` gerekmez (yerel varsayılanlar `infra/docker-c
 ```sh
 docker compose -f infra/docker-compose.dev.yml up -d --build --wait   # postgres + migrate + api + worker
 # API: http://127.0.0.1:3100/api/health  ->  {"status":"ok"}
-docker compose -f infra/docker-compose.dev.yml exec kombin-api node --conditions=kombin-dist dist/cli.js check
+docker compose -f infra/docker-compose.dev.yml run --rm --no-deps -T kombin-api node --conditions=kombin-dist dist/cli.js check
 docker compose -f infra/docker-compose.dev.yml logs -f kombin-api kombin-worker
 docker compose -f infra/docker-compose.dev.yml down                  # durdur (veri volume'de kalır)
 ```

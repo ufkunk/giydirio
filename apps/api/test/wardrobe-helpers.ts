@@ -6,19 +6,23 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import sharp from 'sharp';
+import { expect, vi } from 'vitest';
 import type { Prisma, PrismaClient } from '../src/db.ts';
-import type { ItemJob, MemoryJobQueue, ShareJob } from '../src/jobs/enqueue.ts';
+import { MemoryJobQueue, type ItemJob, type ShareJob } from '../src/jobs/enqueue.ts';
 import {
+  DeadlineExceeded,
   handleItemCutout,
   handleItemProcess,
   handleShareProcess,
   type MediaJobDeps,
 } from '../src/jobs/media-jobs.ts';
+import { MEDIA_RETRY_LIMIT } from '../src/jobs/media-queues.ts';
 import { JOBS } from '../src/jobs/queues.ts';
 import { SharpGate } from '../src/jobs/sharp-gate.ts';
 import type { Clock } from '../src/lib/clock.ts';
 import type { MediaStorage } from '../src/media/storage.ts';
 import { RateLimiter } from '../src/rate-limit/limiter.ts';
+import { RULES } from '../src/rate-limit/rules.ts';
 import { PgRateLimitStore } from '../src/rate-limit/store.ts';
 import { nextIp } from './auth-helpers.ts';
 import { TEST_CONFIG } from './helpers.ts';
@@ -123,6 +127,32 @@ export function chunkedPayload(
     }
   }
   return { stream: Readable.from(generate(), { objectMode: false }), produced: () => produced };
+}
+
+/** Yavaş gövde: ilk baytlardan sonra `midway` biter, ardından kalanı gönderilir. */
+export function slowPayload(payload: Buffer, midway: () => Promise<void>): Readable {
+  async function* generate() {
+    yield payload.subarray(0, 64);
+    await midway();
+    yield payload.subarray(64);
+  }
+  return Readable.from(generate(), { objectMode: false });
+}
+
+/**
+ * Yavaş gövdenin ortasında günlük 20 başarısız sınırını doldurur. Önce isteğin gövdeden önceki
+ * sınırları geçmesi beklenir (bayt ayırması onlardan sonradır); yoksa ret oradan gelirdi.
+ */
+export async function fillFailuresMidway(
+  prisma: PrismaClient,
+  limiter: RateLimiter,
+  userId: string,
+): Promise<void> {
+  await vi.waitFor(
+    async () => expect(await counter(prisma, RULES.uploadBytesHour.name)).toBeGreaterThan(0),
+    { timeout: 5_000 },
+  );
+  for (let i = 0; i < 20; i++) await limiter.hit(RULES.uploadFailedDay, userId);
 }
 
 /** Medya klasöründeki geçici yükleme dosyalarının sayısı. */
@@ -327,12 +357,17 @@ export function mediaDeps(
     limiter: new RateLimiter(new PgRateLimitStore(prisma), TEST_CONFIG.ipHmacKey, clock),
     storage,
     gate: new SharpGate(),
+    jobs: new MemoryJobQueue(),
     log: silentLog,
     ...extra,
   };
 }
 
-/** Kuyruktaki `item.process` / `item.cutout` / `share.process` işlerini çalıştırır ve kuyruktan çıkarır. */
+/**
+ * Kuyruktaki `item.process` / `item.cutout` / `share.process` işlerini çalıştırır ve kuyruktan çıkarır.
+ * İş durumu pg-boss'taki gibidir: sürerken `active`; çöken deneme (`DeadlineExceeded` taklidi) `active`
+ * kalır; başka hatada `retry`'ye döner (silme işareti korunur), son denemede iş biter.
+ */
 export async function runQueued(
   jobs: MemoryJobQueue,
   deps: MediaJobDeps,
@@ -343,12 +378,25 @@ export async function runQueued(
   for (let i = jobs.jobs.length - 1; i >= 0; i--) {
     if (jobs.jobs[i]!.name === name) jobs.jobs.splice(i, 1);
   }
+  const jobDeps: MediaJobDeps = { ...deps, jobs };
   for (const job of pending) {
-    if (name === JOBS.shareProcess) {
-      await handleShareProcess(deps, { data: job.data as ShareJob, retryCount });
-    } else {
-      const handler = name === JOBS.itemProcess ? handleItemProcess : handleItemCutout;
-      await handler(deps, { data: job.data as ItemJob, retryCount });
+    const id =
+      name === JOBS.shareProcess ? (job.data as ShareJob).shareId : (job.data as ItemJob).itemId;
+    jobs.setActive(name, id);
+    try {
+      if (name === JOBS.shareProcess) {
+        await handleShareProcess(jobDeps, { data: job.data as ShareJob, retryCount });
+      } else {
+        const handler = name === JOBS.itemProcess ? handleItemProcess : handleItemCutout;
+        await handler(jobDeps, { data: job.data as ItemJob, retryCount });
+      }
+      jobs.settle(name, id);
+    } catch (err) {
+      if (!(err instanceof DeadlineExceeded)) {
+        if (retryCount >= MEDIA_RETRY_LIMIT) jobs.settle(name, id);
+        else jobs.setRetry(name, id);
+      }
+      throw err;
     }
   }
   return pending.length;

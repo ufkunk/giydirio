@@ -2,6 +2,7 @@
 // ön denetimi, kilit bilgisi e-postası) 5.7 ve web 18.2 ile paylaşılır.
 import type { Me } from '@kombin/contract';
 import type { AppContext } from '../context.ts';
+import type { Tx } from '../db.ts';
 import { ApiError, rateLimitedError } from '../errors.ts';
 import { JOBS } from '../jobs/queues.ts';
 import { withTx } from '../lib/tx.ts';
@@ -12,7 +13,9 @@ import {
   requestCode,
   verifyCode,
   type ChallengeResult,
+  type VerifyOutcome,
 } from './codes.ts';
+import { EQUAL_WORK_PAD } from './keys.ts';
 import { buildMe } from './me.ts';
 import { createSession } from './session.ts';
 
@@ -43,11 +46,41 @@ export async function withCodeAttempt<T extends { wrongAttempt: boolean }>(
   return result;
 }
 
-/** Kod kilidiyle IP 24 sa beklemeye girdiyse hesabın sahibine bilgi e-postası (günde 1). */
-export async function notifyCodeLockout(ctx: AppContext, email: string | null): Promise<void> {
-  if (email === null) return;
-  const notice = await ctx.limiter.hit(RULES.codeLockNoticeDay, email); // transaction dışında
-  if (!notice.allowed) return;
+/** 24 sa beklemeyi başlatan denemenin challenge'ı ve hesabının adresi (tuzakta `null`). */
+export interface LockoutTarget {
+  challengeId: string;
+  email: string | null;
+}
+
+/** Bekleme başladıysa hesabın adresini okur; tuzakta aynı sorgu boş döner (eşit iş, 1.11). */
+export async function readLockoutTarget(
+  tx: Tx,
+  outcome: Extract<VerifyOutcome, { ok: false }>,
+  challengeId: string,
+): Promise<LockoutTarget | null> {
+  if (outcome.lockout === null) return null;
+  const [user] = await tx.$queryRaw<{ email: string }[]>`
+    SELECT email FROM users WHERE id = ${outcome.lockout.userId}::uuid`;
+  return { challengeId, email: user?.email ?? null };
+}
+
+/**
+ * Kod kilidiyle IP 24 sa beklemeye girdiyse hesabın sahibine bilgi e-postası (günde 1). Tuzakta e-posta
+ * gitmez ama aynı sayaç yazısı dolgu anahtarına yapılır: fazladan commit adresin hesabı olduğunu
+ * süreden sızdırırdı (1.11, A16).
+ */
+export async function notifyCodeLockout(
+  ctx: AppContext,
+  target: LockoutTarget | null,
+): Promise<void> {
+  if (target === null) return;
+  const { challengeId, email } = target;
+  // Transaction dışında.
+  const notice = await ctx.limiter.hit(
+    RULES.codeLockNoticeDay,
+    email ?? `${EQUAL_WORK_PAD}${challengeId}`,
+  );
+  if (email === null || !notice.allowed) return;
   ctx.jobs.enqueue(JOBS.emailAccount, { to: email, kind: 'CODE_LOCKOUT', registration: false });
 }
 
@@ -80,18 +113,10 @@ export async function verifyEmail(
         passwordProof,
       });
       if (!outcome.ok) {
-        const lockoutEmail = outcome.lockoutUserId
-          ? ((
-              await tx.user.findUnique({
-                where: { id: outcome.lockoutUserId },
-                select: { email: true },
-              })
-            )?.email ?? null)
-          : null;
         return {
           ok: false as const,
           error: outcome.error,
-          lockoutEmail,
+          lockout: await readLockoutTarget(tx, outcome, input.challengeId),
           wrongAttempt: outcome.wrongAttempt,
         };
       }
@@ -114,7 +139,7 @@ export async function verifyEmail(
   });
 
   if (!result.ok) {
-    await notifyCodeLockout(ctx, result.lockoutEmail);
+    await notifyCodeLockout(ctx, result.lockout);
     throw new ApiError(result.error);
   }
   if (!result.me) throw new ApiError('INTERNAL_ERROR');
@@ -141,10 +166,10 @@ export async function resendVerification(
       ...(input.previousChallengeId ? { previousChallengeId: input.previousChallengeId } : {}),
     });
   });
-  if (outcome.code !== null) {
+  if (outcome.issued !== null) {
     ctx.jobs.enqueue(JOBS.emailCode, {
       to: input.email,
-      code: outcome.code,
+      ...outcome.issued,
       purpose: 'EMAIL_VERIFY',
       registration: true,
     });

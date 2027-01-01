@@ -327,9 +327,11 @@ export async function failCleanup(
 export const CLOSURE_MAX = 20;
 
 /**
- * Kullanıcı çökme eşiği kapatması (8.1 "Toplu kapatma", şema A-22): `open_attempts` ≥ 1 olan
- * `PROCESSING` parçalar, işlenmekte olan kesik görüntüler ve `PROCESSING` paylaşımlar (en çok 20),
- * her biri kendi transaction'ında 3. sınıfla. Kapatma yeni kapatma başlatmaz.
+ * Kullanıcı çökme eşiği kapatması (8.1 "Toplu kapatma", 8.10, şema A-22): `open_attempts` ≥ 1 olan
+ * `PROCESSING` parçalar ve paylaşımlar ile işlenmemiş **bütün** kesik görüntüler (hiç denenmemiş
+ * olsa da; requirements karar 44, "Fren iki yönlüdür"), en çok 20 kayıt, her biri kendi
+ * transaction'ında 3. sınıfla. Sınırı aşan veya kapatma yarıda kaldığı için kalan kayıt deneme başı
+ * freninde kapanır. Kapatma yeni kapatma başlatmaz.
  */
 export async function crashClosure(deps: TransitionDeps, ownerId: string): Promise<number> {
   // Toplam en çok 20 kayıt: önce parçalar, sonra paylaşımlar, en son kesik görüntüler.
@@ -344,7 +346,7 @@ export async function crashClosure(deps: TransitionDeps, ownerId: string): Promi
       SELECT m.cutout_item_id AS id, 'cutout'::text AS kind FROM media_files m
         JOIN wardrobe_items wi ON wi.id = m.cutout_item_id
        WHERE m.owner_id = ${ownerId}::uuid AND m.kind = 'ITEM_CUTOUT' AND m.processed_at IS NULL
-         AND wi.cutout_open_attempts >= 1
+         AND wi.cleanup_status = 'PENDING'
     ) t
     ORDER BY CASE kind WHEN 'item' THEN 0 WHEN 'share' THEN 1 ELSE 2 END, id
     LIMIT ${CLOSURE_MAX}::int`;

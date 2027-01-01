@@ -7,9 +7,11 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { BottomSheet } from '../components/BottomSheet.tsx';
 import { IconButton } from '../components/TopBar.tsx';
 import { IconCircle } from '../outfit/StateBlock.tsx';
+import { useNextPage } from '../query/useNextPage.ts';
 import { useTheme } from '../theme/theme.ts';
 import { radius, sizes, spacing, typography } from '../theme/tokens.ts';
 import { PageFooter } from '../wear/components.tsx';
+import { SHARE_KEYS } from './api.ts';
 import { useLikers } from './hooks.ts';
 import { Initial } from './ShareCard.tsx';
 import { LIKES_TEXTS as T } from './texts.ts';
@@ -29,6 +31,7 @@ export function LikesSheet({
 }) {
   const { colors } = useTheme();
   const query = useLikers(shareId ?? 'none', shareId !== null);
+  const more = useNextPage(SHARE_KEYS.likes(shareId ?? 'none'), query);
   const likers = (query.data?.pages ?? []).flatMap((page) => page.items);
   const seen = new Set<string>();
   const rows = likers.filter((liker) => {
@@ -38,15 +41,8 @@ export function LikesSheet({
   });
 
   useEffect(() => {
-    if (
-      shareId !== null &&
-      query.hasNextPage &&
-      !query.isFetchingNextPage &&
-      !query.isFetchNextPageError
-    ) {
-      void query.fetchNextPage();
-    }
-  }, [shareId, query]);
+    if (shareId !== null) more.onEndReached();
+  }, [shareId, more]);
 
   let body;
   if (rows.length > 0) {
@@ -75,9 +71,9 @@ export function LikesSheet({
           </Pressable>
         ))}
         <PageFooter
-          loading={query.isFetchingNextPage}
-          error={query.isFetchNextPageError ? query.error : null}
-          onRetry={() => void query.fetchNextPage()}
+          loading={more.loading}
+          error={more.error}
+          onRetry={more.retry}
           testID="likes-next"
         />
       </View>

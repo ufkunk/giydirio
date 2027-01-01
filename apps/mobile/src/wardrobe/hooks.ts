@@ -3,12 +3,14 @@
 import type { WardrobeItem } from '@kombin/contract';
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect } from 'react';
+import { isRefreshing, patchQueriesData, restartRefresh } from '../query/patchCache.ts';
 import { uploadQueue } from '../upload/queue.ts';
 import {
   WARDROBE_KEYS,
   fetchItem,
   fetchStats,
   fetchWardrobePage,
+  isFilterEmpty,
   type WardrobeFilter,
   type WardrobePage,
 } from './api.ts';
@@ -55,7 +57,8 @@ const ITEM_POLL_MS = 5_000;
 /** Parça silindi / kaldırıldı: ayrıntı ve liste önbelleklerinden çıkar, sayaçlar yenilenir. */
 export function removeItemFromCache(client: Client, id: string): void {
   client.removeQueries({ queryKey: WARDROBE_KEYS.item(id), exact: true });
-  client.setQueriesData<{ pages: WardrobePage[]; pageParams: unknown[] }>(
+  patchQueriesData<{ pages: WardrobePage[]; pageParams: unknown[] }>(
+    client,
     { queryKey: [...WARDROBE_KEYS.all, 'list'] },
     (data) =>
       data
@@ -86,10 +89,15 @@ export function findCachedItem(client: Client, id: string): WardrobeItem | undef
   return undefined;
 }
 
-/** Yazmadan sonra ayrıntı önbelleği güncellenir, listeler ve sayaçlar yenilenir. */
+/**
+ * Yazmadan sonra: ayrıntı ve listelerdeki kopya yerinde güncellenir, sayaçlar yenilenir. Süzgeçli
+ * listeler sunucudan yenilenir, çünkü parça süzgece girmiş ya da süzgeçten çıkmış olabilir;
+ * süzgeçsiz liste yalnız o sırada yenilemesi sürüyorsa yeniden istenir (`restartRefresh` gibi).
+ */
 export function applyItemUpdate(client: Client, item: WardrobeItem): void {
   client.setQueryData(WARDROBE_KEYS.item(item.id), item);
-  client.setQueriesData<{ pages: WardrobePage[]; pageParams: unknown[] }>(
+  patchQueriesData<{ pages: WardrobePage[]; pageParams: unknown[] }>(
+    client,
     { queryKey: [...WARDROBE_KEYS.all, 'list'] },
     (data) =>
       data
@@ -102,6 +110,12 @@ export function applyItemUpdate(client: Client, item: WardrobeItem): void {
           }
         : data,
   );
+  restartRefresh(client, WARDROBE_KEYS.item(item.id));
+  void client.invalidateQueries({
+    queryKey: [...WARDROBE_KEYS.all, 'list'],
+    predicate: (query) =>
+      !isFilterEmpty(query.queryKey[2] as WardrobeFilter) || isRefreshing(query),
+  });
   void client.invalidateQueries({ queryKey: WARDROBE_KEYS.stats });
 }
 

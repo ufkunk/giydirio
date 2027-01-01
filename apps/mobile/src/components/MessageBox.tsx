@@ -15,10 +15,20 @@ export interface MessageBoxProps {
   /** Metnin başındaki kalın cümle (ör. Y-08 "Bu işlem geri alınamaz."). */
   boldLead?: string;
   children?: ReactNode;
+  /** `false`: metin değişince kendiliğinden duyurulmaz (duyuruyu çağıran yapar). */
+  live?: boolean;
   testID?: string;
 }
 
-export function MessageBox({ kind, icon, text, boldLead, children, testID }: MessageBoxProps) {
+export function MessageBox({
+  kind,
+  icon,
+  text,
+  boldLead,
+  children,
+  live = true,
+  testID,
+}: MessageBoxProps) {
   const { colors } = useTheme();
   const palette = {
     info: { bg: colors.primarySoft, fg: colors.primaryStrong },
@@ -32,7 +42,7 @@ export function MessageBox({ kind, icon, text, boldLead, children, testID }: Mes
       <View style={styles.body}>
         <Text
           accessibilityRole={kind === 'err' ? 'alert' : 'text'}
-          accessibilityLiveRegion={kind === 'err' ? 'assertive' : 'polite'}
+          accessibilityLiveRegion={!live ? 'none' : kind === 'err' ? 'assertive' : 'polite'}
           style={[styles.text, { color: palette.fg }]}
         >
           {boldLead ? <Text style={styles.bold}>{boldLead}</Text> : null}

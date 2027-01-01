@@ -4,7 +4,7 @@
 # Kullanım (kombin deposunun kökünden):
 #   docker compose -f infra/docker-compose.dev.yml up -d --build    # postgres + migrate + api + worker
 #   docker compose -f infra/docker-compose.dev.yml up -d kombin-postgres   # yalnız veritabanı
-#   docker compose -f infra/docker-compose.dev.yml exec kombin-api \
+#   docker compose -f infra/docker-compose.dev.yml run --rm --no-deps -T kombin-api \
 #     node --conditions=kombin-dist dist/cli.js check               # sunucu komutları (sözleşme 19.1)
 #   docker compose -f infra/docker-compose.dev.yml down             # durdur (veri kalır)
 # Ayrıntı: README.md "Docker ile yerel çalıştırma".

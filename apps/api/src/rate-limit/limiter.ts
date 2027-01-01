@@ -8,7 +8,9 @@ import { utcDay, type Clock } from '../lib/clock.ts';
 import { windowBounds, type RateLimitRule } from './rules.ts';
 import type { CounterDb, CounterHit, RateLimitStore } from './store.ts';
 
-/** `GLOBAL` anahtar türünün özeti: 32 sıfır bayt (şema 3.2). */
+/** `GLOBAL` türündeki gerçek sayacın ham anahtarı. */
+export const GLOBAL_KEY = 'global';
+/** Onun özeti: 32 sıfır bayt (şema 3.2). */
 const GLOBAL_KEY_HASH = new Uint8Array(32);
 
 export interface RateLimitResult {
@@ -36,9 +38,12 @@ export class RateLimiter {
     private readonly clock: Clock,
   ) {}
 
-  /** Anahtarın özeti. `IP` türünde adres normalleştirilir. */
+  /**
+   * Anahtarın özeti. `IP` türünde adres normalleştirilir. `GLOBAL` türünde yalnız `GLOBAL_KEY` sabit
+   * özete düşer; eşit iş dolgusu (`EQUAL_WORK_PAD`) HMAC alır, yoksa gerçek sayacı artırırdı (A16).
+   */
   keyHash(rule: RateLimitRule, rawKey: string): Uint8Array<ArrayBuffer> {
-    if (rule.keyType === 'GLOBAL') return GLOBAL_KEY_HASH;
+    if (rule.keyType === 'GLOBAL' && rawKey === GLOBAL_KEY) return GLOBAL_KEY_HASH;
     return hmacSha256(this.hmacKey, rule.keyType === 'IP' ? normalizeIp(rawKey) : rawKey);
   }
 

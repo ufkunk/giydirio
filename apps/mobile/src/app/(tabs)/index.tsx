@@ -24,6 +24,7 @@ import { MessageBox } from '../../components/MessageBox.tsx';
 import { Toast, useToast } from '../../components/Toast.tsx';
 import { useIsOnline } from '../../network/online.ts';
 import { StateBlock } from '../../outfit/StateBlock.tsx';
+import { useNextPage } from '../../query/useNextPage.ts';
 import { SHARE_KEYS } from '../../share/api.ts';
 import { uniqueItems, useFeed, useLikeActions } from '../../share/hooks.ts';
 import { LikesSheet } from '../../share/LikesSheet.tsx';
@@ -43,6 +44,7 @@ export default function FeedScreen() {
   const online = useIsOnline();
   const me = useMe(true);
   const query = useFeed();
+  const more = useNextPage(SHARE_KEYS.feed, query);
   const queue = useShareQueue();
   const likes = useLikeActions();
   const badges = useBadges();
@@ -159,21 +161,17 @@ export default function FeedScreen() {
         ListEmptyComponent={empty}
         ListFooterComponent={
           <PageFooter
-            loading={query.isFetchingNextPage}
-            error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : nextPageError}
-            onRetry={() => void query.fetchNextPage()}
+            loading={more.loading}
+            error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : more.error}
+            onRetry={more.retry}
             testID="feed-next"
           />
         }
         onEndReachedThreshold={0.5}
-        onEndReached={() => {
-          if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-            void query.fetchNextPage();
-          }
-        }}
+        onEndReached={more.onEndReached}
         refreshControl={
           <RefreshControl
-            refreshing={query.isRefetching && !query.isFetchingNextPage}
+            refreshing={query.isRefetching && !more.loading}
             onRefresh={() => {
               shareQueue.resume();
               void query.refetch();

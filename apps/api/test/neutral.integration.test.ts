@@ -6,7 +6,7 @@ import { convertCodesToDecoy } from '../src/auth/codes.ts';
 import { emailBlockHmac, targetEmailHmac } from '../src/auth/keys.ts';
 import type { PrismaClient } from '../src/db.ts';
 import { runCleanupHourly } from '../src/jobs/cleanup-hourly.ts';
-import { DAY_MS, MINUTE_MS, SECOND_MS } from '../src/lib/clock.ts';
+import { DAY_MS, HOUR_MS, MINUTE_MS, SECOND_MS } from '../src/lib/clock.ts';
 import { createPasswordHasher, PRODUCTION_ARGON2 } from '../src/lib/password.ts';
 import {
   PASSWORD,
@@ -19,13 +19,14 @@ import {
   type AuthHarness,
 } from './auth-helpers.ts';
 import { K4_TABLES, TEST_CONFIG, createTestPrisma, describeDb, truncate } from './helpers.ts';
+import { SAMPLES_PER_PATH, TIMING_RATIO, measureTiming } from './timing.ts';
 
 const silentLog = { info: () => {}, warn: () => {}, error: () => {} };
 
 /**
  * Zamanlama testlerinin seçenekleri (Kugisaki K5 K-1): paralel tam koşuda makine yükü ölçümü bir kez
- * saptırabiliyordu. Eşik (`TIMING_RATIO`) aynı kalır; blok sayısı 5 ve tek yeniden deneme (yeniden
- * denemenin de aynı eşikle geçmesi gerekir).
+ * saptırabiliyordu. Eşik (`TIMING_RATIO`) aynı kalır; ölçüm eşleştirilmiş farkla yapılır (timing.ts) ve
+ * tek yeniden deneme vardır (yeniden denemenin de aynı eşikle geçmesi gerekir).
  */
 const TIMING_TEST_OPTIONS = { timeout: 180_000, retry: 1 };
 
@@ -286,6 +287,194 @@ describeDb('nötr yanıtlar (1.11) ve zamanlama (5.1, 5.2, 5.4)', () => {
     },
   );
 
+  /** `rate_limit_counters` son boşaltıldığından beri yapılan sayaç yazıları (kural, değer). */
+  const counterWrites = async (): Promise<[string, number][]> =>
+    (await prisma.rateLimitCounter.findMany({ orderBy: [{ rule: 'asc' }, { count: 'asc' }] })).map(
+      (r) => [r.rule, r.count],
+    );
+
+  it('eşit iş (5.1): yeni / kayıtlı / engelli e-postada aynı sayaç ve satır yazıları', async () => {
+    const { email: registered } = await registerAndVerify(h);
+    const blocked = 'engelli-esit@ornek.test';
+    await prisma.emailBlockListEntry.create({
+      data: {
+        emailHmac: emailBlockHmac(TEST_CONFIG, blocked),
+        createdAt: h.clock.now(),
+        expiresAt: new Date(h.clock.now().getTime() + DAY_MS),
+      },
+    });
+    const rowCounts = async () => [
+      await prisma.verificationCode.count(),
+      await prisma.username.count(),
+    ];
+    const writes = async (email: string, retry?: { username: string; key: string }) => {
+      const before = await rowCounts();
+      await truncate(prisma, ['rate_limit_counters']);
+      const res = await post(
+        h.app,
+        '/api/v1/auth/register',
+        registerBody({ email, ...(retry ? { username: retry.username } : {}) }),
+        retry ? { headers: { 'idempotency-key': retry.key } } : {},
+      );
+      expect(res.statusCode, res.body).toBe(202);
+      const after = await rowCounts();
+      return { counters: await counterWrites(), rows: after.map((n, i) => n - before[i]!) };
+    };
+    const first = await writes('yeni-esit@ornek.test');
+    expect(first.rows).toEqual([1, 1]);
+    expect(first.counters.map(([rule]) => rule)).toEqual(
+      expect.arrayContaining(['account_notice_email_day', 'register_email_global_hour']),
+    );
+    expect(await writes(registered)).toEqual(first);
+    expect(await writes(blocked)).toEqual(first);
+
+    // Aynı gün ikinci istek: kayıtlı adrese bilgi e-postası gitmiştir (yenisi gitmez), ilk isteği hesabı
+    // açan yeni adrese gitmemiştir. Yazı sayısı yine eşit olmalı.
+    const secondRequestHits = async (email: string) => {
+      const total = async () => (await counterWrites()).reduce((sum, [, n]) => sum + n, 0);
+      await truncate(prisma, ['rate_limit_counters']);
+      await post(h.app, '/api/v1/auth/register', registerBody({ email }));
+      const before = await total();
+      const res = await post(h.app, '/api/v1/auth/register', registerBody({ email }));
+      expect(res.statusCode, res.body).toBe(202);
+      return (await total()) - before;
+    };
+    expect(await secondRequestHits(registered)).toBe(
+      await secondRequestHits('yeni-ikinci@ornek.test'),
+    );
+
+    // Anahtarlı yeniden deneme, ad başka e-postaya ait: denenen adres kayıtlı olsa da olmasa da eşit.
+    const retry = { username: uniqueName(), key: '5f0c2b1e-6a55-4c0e-9d3f-0f5d7a1c2b3e' };
+    await writes('ad-sahibi@ornek.test', retry);
+    const missing = await writes('hic-kayitsiz@ornek.test', retry);
+    expect(missing.rows).toEqual([1, 0]);
+    expect(await writes(registered, retry)).toEqual(missing);
+  });
+
+  it('eşit iş (5.1): e-posta göndermeyen kayıt istekleri gerçek GLOBAL sayacı artırmaz, sıkı mod açılmaz', async () => {
+    // Adres başına günde 10 kod isteği sınırı dolmasın diye 5 engelli adrese 9'ar istek: her adresin
+    // yalnız ilk isteği bilgi e-postası gönderir (5), kalan 40'ı dolguya yazar (sıkı mod eşiği 30).
+    const emails = Array.from({ length: 5 }, (_, i) => `engelli-global-${i}@ornek.test`);
+    await prisma.emailBlockListEntry.createMany({
+      data: emails.map((email) => ({
+        emailHmac: emailBlockHmac(TEST_CONFIG, email),
+        createdAt: h.clock.now(),
+        expiresAt: new Date(h.clock.now().getTime() + DAY_MS),
+      })),
+    });
+    for (let i = 0; i < 9; i++) {
+      for (const email of emails) {
+        const res = await post(h.app, '/api/v1/auth/register', registerBody({ email }));
+        expect(res.statusCode, res.body).toBe(202);
+      }
+    }
+    expect(h.jobs.jobs).toHaveLength(5);
+    const rows = await prisma.rateLimitCounter.findMany({
+      where: { rule: 'register_email_global_hour' },
+      orderBy: { count: 'asc' },
+    });
+    expect(rows.map((r) => [Buffer.from(r.keyHash).equals(Buffer.alloc(32)), r.count])).toEqual([
+      [true, 5],
+      [false, 40],
+    ]);
+    expect(await prisma.rateLimitCounter.count({ where: { rule: 'register_strict_mode' } })).toBe(
+      0,
+    );
+  });
+
+  it('eşit iş (5.2): gerçek ve tuzak challenge’a yanlış kodda aynı yazılar (24 sa bekleme başlatan 3. kilit dahil)', async () => {
+    const { email: registered } = await registerAndVerify(h);
+    const trace = async (email: string, ip: string) => {
+      const out: unknown[] = [];
+      let res = await post(h.app, '/api/v1/auth/register', registerBody({ email }), { ip });
+      for (let round = 0; round < 3; round++) {
+        expect(res.statusCode, res.body).toBe(202);
+        const challengeId = res.json().challengeId as string;
+        const code = wrongCode(h.jobs.lastCode(email, 'EMAIL_VERIFY'));
+        for (let attempt = 0; attempt < 5; attempt++) {
+          await truncate(prisma, ['rate_limit_counters']);
+          const r = await post(
+            h.app,
+            '/api/v1/auth/verify-email',
+            { challengeId, code, password: PASSWORD },
+            { ip },
+          );
+          const row = await prisma.verificationCode.findUniqueOrThrow({ where: { challengeId } });
+          const lockouts = await prisma.codeIpLockout.findMany({
+            where: { targetEmailHmac: targetEmailHmac(TEST_CONFIG, email) },
+          });
+          out.push({
+            status: r.statusCode,
+            code: r.json().error.code,
+            counters: await counterWrites(),
+            attempts: row.attemptCount,
+            locked: row.lockedAt !== null,
+            lockouts: lockouts.map((l) => [l.consecutiveLocked, l.blockedUntil !== null]),
+          });
+        }
+        h.clock.advance(HOUR_MS);
+        if (round < 2) {
+          res = await post(h.app, '/api/v1/auth/verify-email/resend', { email }, { ip });
+        }
+      }
+      return out;
+    };
+    const real = await trace('gercek-esit@ornek.test', '203.0.113.61');
+    expect(real[0]).toMatchObject({
+      status: 400,
+      code: 'INVALID_CODE',
+      attempts: 1,
+      counters: expect.arrayContaining([['code_wrong_ip_hour', 1]]),
+    });
+    expect(real.at(-1)).toMatchObject({
+      code: 'CODE_LOCKED',
+      lockouts: [[0, true]],
+      counters: expect.arrayContaining([['code_lock_notice_day', 1]]),
+    });
+    h.jobs.clear();
+    expect(await trace(registered, '203.0.113.62')).toEqual(real);
+    // Tuzakta kilit bilgisi e-postası gitmez (yalnız kayıt isteğinin bilgi e-postası).
+    expect(h.jobs.jobs).toHaveLength(1);
+  });
+
+  it('eşit iş (5.4): hesap yok / şifre yanlış / doğrulanmamış hesapta aynı sayaç yazıları', async () => {
+    // Zamanlama ölçümünden bağımsız, kesin denetim: fazladan bir yazı (commit) hesabın varlığını
+    // süreden sızdırır (A16).
+    const { email: verified } = await registerAndVerify(h);
+    const body = registerBody();
+    await post(h.app, '/api/v1/auth/register', body);
+    const writes = async (identifier: string, password: string) => {
+      await truncate(prisma, ['rate_limit_counters']);
+      const res = await post(h.app, '/api/v1/auth/login', { identifier, password });
+      expect(res.statusCode).toBe(401);
+      return counterWrites();
+    };
+    const missing = await writes('kimse-yok@ornek.test', PASSWORD);
+    expect(missing.map(([rule]) => rule)).toContain('login_fail_account');
+    expect(await writes(verified, 'yanlis-sifre')).toEqual(missing);
+    expect(await writes(String(body.email), PASSWORD)).toEqual(missing);
+
+    // Saatte 50. hatalı deneme (bilgi e-postası eşiği): yazı üç yolda da yapılır, e-posta yalnız
+    // doğrulanmış hesaba gider.
+    const fiftieth = async (identifier: string, password: string) => {
+      await truncate(prisma, ['rate_limit_counters']);
+      const alerts = async () =>
+        (await counterWrites()).filter(([rule]) => rule === 'login_alert_account_day');
+      for (let i = 0; i < 49; i++) {
+        await post(h.app, '/api/v1/auth/login', { identifier, password });
+      }
+      expect(await alerts()).toEqual([]);
+      h.jobs.clear();
+      const res = await post(h.app, '/api/v1/auth/login', { identifier, password });
+      expect(res.statusCode).toBe(401);
+      return { alerts: await alerts(), mails: h.jobs.jobs.length };
+    };
+    const alerts = [['login_alert_account_day', 1]];
+    expect(await fiftieth('kimse-yok@ornek.test', PASSWORD)).toEqual({ alerts, mails: 0 });
+    expect(await fiftieth(String(body.email), PASSWORD)).toEqual({ alerts, mails: 0 });
+    expect(await fiftieth(verified, 'yanlis-sifre')).toEqual({ alerts, mails: 1 });
+  });
+
   it(
     'zamanlama (5.4): hesap yok / şifre yanlış / doğrulanmamış hesap aynı yanıt ve yakın süre',
     TIMING_TEST_OPTIONS,
@@ -414,68 +603,3 @@ describeDb('nötr yanıtlar (1.11) ve zamanlama (5.1, 5.2, 5.4)', () => {
     expect(g2.json().challengeId).toBe(g1.json().challengeId);
   });
 });
-
-/**
- * Zamanlama ölçütü (sözleşme 5.1, 5.2, 5.4; mimari 4.1): yol medyanları arasındaki en büyük fark,
- * aynı ortamda ölçülen tek argon2id süresinin bu oranından küçük olmalı.
- */
-const TIMING_RATIO = 0.2;
-const WARMUP = 3;
-const BLOCKS = 5;
-const PER_BLOCK = 30;
-/** `measureTiming` her yolu tam bu kadar çağırır. */
-const SAMPLES_PER_PATH = WARMUP + BLOCKS * PER_BLOCK;
-
-/**
- * Kararlı zamanlama ölçümü (Kugisaki K-1, rev. 1.9.3). Tek bir 30'luk turun medyan farkı, makinedeki
- * anlık yük (GC, Postgres checkpoint, başka süreç) yüzünden eşiğin çevresinde oynuyordu. Burada:
- * - Önce `WARMUP` tur atılır, sayılmaz (JIT, bağlantı havuzu, planlayıcı önbelleği).
- * - `BLOCKS` ayrı blok ölçülür; her blokta `PER_BLOCK` tur, her turda yollar **dönüşümlü sırayla**
- *   (tur r'de r. yoldan başlayarak; sabit sıranın konum etkisi bir yola yığılmasın) birer kez çalışır.
- * - Argon2 referansı her turda yolların arasında bir kez ölçülür (aynı anlık yük altında).
- * - Her bloğun farkı = yol medyanlarının en büyüğü - en küçüğü; sonuç farkı = blok farklarının
- *   **medyanı**. Tek bir gürültülü blok sonucu değiştirmez.
- * Sızıntıyı yakalama gücü korunur: bir yolda argon2 hiç çalışmasa ya da süre farkı eşiği aşan
- * sistematik bir iş farkı olsa bu fark her blokta görünür, blokların çoğunda eşik aşılır ve medyan
- * da aşar. Eşik (%20) değişmedi.
- */
-async function measureTiming(input: {
-  paths: Record<string, () => Promise<number>>;
-  argon: () => Promise<unknown>;
-}): Promise<{ spread: number; argon: number; describe: () => string }> {
-  const names = Object.keys(input.paths);
-  const argon: number[] = [];
-  const blocks: Record<string, number[]>[] = [];
-  for (let r = 0; r < WARMUP; r++) for (const name of names) await input.paths[name]!();
-  for (let b = 0; b < BLOCKS; b++) {
-    const times: Record<string, number[]> = Object.fromEntries(names.map((k) => [k, []]));
-    for (let r = 0; r < PER_BLOCK; r++) {
-      for (let j = 0; j < names.length; j++) {
-        const name = names[(r + j) % names.length]!;
-        times[name]!.push(await input.paths[name]!());
-      }
-      const t = performance.now();
-      await input.argon();
-      argon.push(performance.now() - t);
-    }
-    blocks.push(times);
-  }
-  const blockMedians = blocks.map((times) => names.map((k) => median(times[k]!)));
-  const spreads = blockMedians.map((m) => Math.max(...m) - Math.min(...m));
-  const argonMedian = median(argon);
-  return {
-    spread: median(spreads),
-    argon: argonMedian,
-    describe: () =>
-      `yollar ${names.join('/')}; blok medyanları ${blockMedians
-        .map((m) => m.map((x) => x.toFixed(1)).join('/'))
-        .join(' | ')} ms; blok farkları ${spreads.map((s) => s.toFixed(2)).join(', ')} ms; ` +
-      `argon2 ${argonMedian.toFixed(1)} ms, sınır ${(TIMING_RATIO * argonMedian).toFixed(2)} ms`,
-  };
-}
-
-function median(values: number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
-}

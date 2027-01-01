@@ -7,7 +7,8 @@
 # Örnekler:
 #   sudo kdc ps
 #   sudo kdc logs --tail 50 kombin-api kombin-worker      # kişisel veri içerebilir: paylaşma
-#   sudo kdc exec kombin-api node --conditions=kombin-dist dist/cli.js check
+#   sudo kdc run --rm --no-deps -T kombin-api node --conditions=kombin-dist dist/cli.js check
+# Sunucu komutları (cli.js) `exec` ile ÇALIŞTIRILMAZ: api'nin 320 MB sınırını paylaşır, api OOM ile ölür.
 # YAPMA: `kdc down -v` (volume'leri, yani bütün Kombin verisini siler).
 set -euo pipefail
 readonly APP_DIR=/opt/kombin

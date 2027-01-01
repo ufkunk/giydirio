@@ -40,6 +40,7 @@ import {
 import {
   chunkedPayload,
   counter,
+  fillFailuresMidway,
   filePartHead,
   insertItem,
   mediaDeps,
@@ -48,6 +49,7 @@ import {
   request,
   runQueued,
   silentLog,
+  slowPayload,
   solidJpeg,
   upload,
   uploadFileCount,
@@ -450,6 +452,31 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
       expect(failing.json().error.code).toBe('UPLOAD_FAILURE_LIMIT');
     });
 
+    it('gövde yavaş gelirken günlük 20 dolarsa 429 UPLOAD_FAILURE_LIMIT (kilit altında): kayıt, iş ve geçici dosya yok', async () => {
+      const body = multipart({}, { field: 'photo', data: red });
+      const before = await opsCount(prisma, 'rate_limited:upload_failed_day');
+      const res = await h.app.inject({
+        method: 'POST',
+        url: '/api/v1/wardrobe/items',
+        payload: slowPayload(body.payload, () =>
+          fillFailuresMidway(prisma, deps().limiter, me.userId),
+        ),
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'idempotency-key': randomUUID(),
+        },
+      });
+      expect(res.statusCode, res.body).toBe(429);
+      expect(res.json().error.code).toBe('UPLOAD_FAILURE_LIMIT');
+      expect(Number(res.headers['retry-after'])).toBeGreaterThan(30); // gün sonuna kadar
+      expect(await opsCount(prisma, 'rate_limited:upload_failed_day')).toBe(before + 1);
+      expect(await prisma.wardrobeItem.count({ where: { ownerId: me.userId } })).toBe(0);
+      expect(h.jobs.of(JOBS.itemProcess)).toHaveLength(0);
+      expect(await uploadFileCount(storage)).toBe(0);
+    });
+
     it('oturumsuz 401', async () => {
       const res = await upload(h.app, 'gecersiz-jeton-gecersiz-jeton-gecersiz-jeto', red);
       expect(res.statusCode).toBe(401);
@@ -715,7 +742,8 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
         processPhoto: async () => {
           inFlight++;
           maxInFlight = Math.max(maxInFlight, inFlight);
-          await sleep(40);
+          // Sabit bekleme yerine öbür işin gelmesi beklenir (yavaş makinede iş geç başlayabilir).
+          for (let i = 0; i < 1000 && maxInFlight < 2; i++) await sleep(5);
           inFlight--;
           throw new DeadlineExceeded();
         },
@@ -889,7 +917,8 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
         }),
         { data: { itemId: id }, retryCount: 0 },
       );
-      await sleep(80);
+      // Son tarih işin ön okumasından sonra başlar; pay, yavaş makinede ön okumanın süresini de karşılar.
+      await sleep(1000);
       hold();
       await expect(pending).rejects.toBeInstanceOf(LockWaitExceeded);
       expect(calls).toBe(0);
@@ -900,6 +929,151 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
       });
       expect(gate.activeCount).toBe(0);
       await noCounters();
+    });
+  });
+
+  // ---------------- 8.8 çökmüş kaydın silinmesi (A29) ----------------
+  // Süreç ölümü yukarıdaki gibi taklittir; iş sürerken ve öldükten sonra kuyrukta `active` kalır.
+  describe('8.8 (d)-(h) çökmüş parçanın silinmesi', () => {
+    const crash = () => Promise.reject(new DeadlineExceeded());
+    const del = async (id: string) => {
+      const res = await request(h.app, 'DELETE', `/api/v1/wardrobe/items/${id}`, me.token);
+      expect(res.statusCode, res.body).toBe(204);
+    };
+    const totals = async () => ({
+      crash: await counter(prisma, RULES.uploadCrashDay.name),
+      failed: await counter(prisma, RULES.uploadFailedDay.name),
+      ops: await opsCount(prisma, 'upload_failed_crash'),
+    });
+    async function uploaded(): Promise<string> {
+      const res = await upload(h.app, me.token, red);
+      expect(res.statusCode, res.body).toBe(202);
+      return res.json().item.id as string;
+    }
+    /** pg-boss süresi dolan işi yeniden dener (`active` işareti korunur). */
+    const retry = (id: string) =>
+      handleItemProcess(deps({ jobs: h.jobs }), { data: { itemId: id }, retryCount: 1 });
+
+    it('(d) çökmeden hemen sonra silinir (iş hâlâ active): yeniden denemede bir kez sayılır', async () => {
+      const id = await uploaded();
+      await expect(processAll({ processPhoto: crash })).rejects.toBeInstanceOf(DeadlineExceeded);
+      await del(id);
+      expect(await totals()).toEqual({ crash: 0, failed: 0, ops: 0 });
+      await retry(id);
+      await retry(id);
+      expect(await totals()).toEqual({ crash: 1, failed: 1, ops: 1 });
+    });
+
+    it('(e) deneme sürerken silinir, sonra süreç ölür: sayılır; o ana kadar 20 sınırında yer tutar', async () => {
+      const id = await uploaded();
+      await expect(
+        processAll({
+          processPhoto: async () => {
+            await del(id);
+            return crash();
+          },
+        }),
+      ).rejects.toBeInstanceOf(DeadlineExceeded);
+      for (let i = 0; i < 19; i++) await insertItem(prisma, me.userId, { status: 'PROCESSING' });
+      const full = await upload(h.app, me.token, red);
+      expect(full.json().error.code).toBe('UPLOAD_PROCESSING_LIMIT');
+      await retry(id);
+      expect(await totals()).toEqual({ crash: 1, failed: 1, ops: 1 });
+      expect((await upload(h.app, me.token, red)).statusCode).toBe(202);
+    });
+
+    it('(f) sorunsuz ya da sistem hatasıyla biten deneme sürerken, hiç denenmemişken, READY ve FAILED iken silme sayılmaz', async () => {
+      const ok = await uploaded();
+      await processAll({
+        processPhoto: async (input: Buffer) => {
+          await del(ok);
+          return processItemPhoto(input);
+        },
+      });
+      const system = await uploaded();
+      await processAll({
+        processPhoto: async () => {
+          await del(system);
+          throw new Error('disk');
+        },
+      });
+      await retry(system);
+      const waiting = await uploaded();
+      await del(waiting);
+      await processAll();
+      for (const data of [
+        { status: 'READY' as const, openAttempts: 1 },
+        { status: 'FAILED' as const, openAttempts: 2 },
+      ]) {
+        await del((await insertItem(prisma, me.userId, data)).id);
+      }
+      expect(await totals()).toEqual({ crash: 0, failed: 0, ops: 0 });
+    });
+
+    it('(g) iş etkin değilken sayaç 1 ve sayaç 2: silmede sayılır; ikincisi freni tutar, şüpheli kayıtlar kapanır', async () => {
+      const one = await insertItem(prisma, me.userId, { status: 'PROCESSING', openAttempts: 1 });
+      const two = await insertItem(prisma, me.userId, { status: 'PROCESSING', openAttempts: 2 });
+      const suspect = await insertItem(prisma, me.userId, {
+        status: 'PROCESSING',
+        openAttempts: 1,
+      });
+      const fresh = await insertItem(prisma, me.userId, { status: 'PROCESSING' });
+      await del(one.id);
+      expect(await totals()).toEqual({ crash: 1, failed: 1, ops: 1 });
+      h.jobs.setActive(JOBS.itemProcess, two.id); // ikinci deneme sürüyor: ilk çökme yine sayılır
+      await del(two.id);
+      await vi.waitFor(async () => {
+        const row = await prisma.wardrobeItem.findUniqueOrThrow({ where: { id: suspect.id } });
+        expect(row.status).toBe('FAILED');
+      });
+      expect(await totals()).toEqual({ crash: 2, failed: 3, ops: 2 });
+      expect(
+        (await prisma.wardrobeItem.findUniqueOrThrow({ where: { id: fresh.id } })).status,
+      ).toBe('PROCESSING');
+    });
+
+    it('(h) kilit beklerken silinen (önceki denemesi çökmüş) kayıt sayılır, dosya işlenmez', async () => {
+      const id = await uploaded();
+      await expect(processAll({ processPhoto: crash })).rejects.toBeInstanceOf(DeadlineExceeded);
+      const gate = new SharpGate();
+      const hold = await gate.acquire(true);
+      let calls = 0;
+      const pending = handleItemProcess(
+        deps({
+          gate,
+          jobs: h.jobs,
+          processPhoto: () => {
+            calls++;
+            return crash();
+          },
+        }),
+        { data: { itemId: id }, retryCount: 1 },
+      );
+      await sleep(200);
+      await del(id);
+      hold();
+      await pending;
+      expect(calls).toBe(0);
+      expect(await totals()).toEqual({ crash: 1, failed: 1, ops: 1 });
+    });
+
+    it('(i) deneme sürerken silinir, deneme içerik hatasıyla biter: sayılmaz, işaret iş bitmeden kalkar; complete kaybolsa da sayılmaz', async () => {
+      const id = await uploaded();
+      h.jobs.setActive(JOBS.itemProcess, id);
+      await handleItemProcess(
+        deps({
+          jobs: h.jobs,
+          processPhoto: async () => {
+            await del(id);
+            expect(await h.jobs.countUnsettledDeletions(prisma, me.userId)).toBe(1);
+            throw new ContentError('decode');
+          },
+        }),
+        { data: { itemId: id }, retryCount: 0 },
+      );
+      expect(await h.jobs.countUnsettledDeletions(prisma, me.userId)).toBe(0);
+      await retry(id);
+      expect(await totals()).toEqual({ crash: 0, failed: 0, ops: 0 });
     });
   });
 

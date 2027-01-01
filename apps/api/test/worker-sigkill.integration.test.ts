@@ -1,8 +1,9 @@
 // K10 (deploy.md 18 A10; sözleşme 8.1 "Testler (rev. 1.3)", 22 N-34): worker'ın GERÇEK `SIGKILL` ile
 // öldürülmesi. Öteki worker testleri süreç ölümünü taklit eder (`DeadlineExceeded`); burada ayrı bir Node
 // süreci (`fixtures/sigkill-worker.ts`) gerçek pg-boss ile `item.process` çalıştırır ve çökerten dosyada
-// kendini `SIGKILL` ile öldürür. Test süreci yeniden başlatır; pg-boss iş süresi 8 sn'ye kısaltılır.
-// Yavaş makinede B'nin ilk denemesi A'nın ölümüne denk gelmeyebilir; beklentiler iki durumu da kabul eder.
+// kendini `SIGKILL` ile öldürür. Test süreci yeniden başlatır ve ölen sürecin işlerinin pg-boss süresini
+// veritabanında doldurur (gerçek süre beklenmez). A, B'nin işaret satırını görmeden ölmez; B, A
+// başlamadan bitmiş olabilir, beklentiler bunu da kabul eder.
 //
 // Yalnız Linux/macOS (CI). Windows'ta `SIGKILL` sinyali yoktur (süreç sonlandırılır, çıkış kodu döner);
 // orada atlanır. Yerelde denemek için `KOMBIN_SIGKILL_TEST=1` (çıkış kodu ölüm sayılır).
@@ -41,10 +42,10 @@ const FIXTURE = path.join(apiDir, 'test', 'fixtures', 'sigkill-worker.ts');
 const isWindows = process.platform === 'win32';
 const runHere = !isWindows || process.env.KOMBIN_SIGKILL_TEST === '1';
 /**
- * Kısaltılmış pg-boss iş süresi. Çocuk süreç komşu beklemesini bundan 2 sn kısa tutar (yavaş CI'da
- * süre süren işin üstünde dolup iş aynı süreçte ikinci kez alınmasın).
+ * pg-boss iş süresi. Yaşayan süreçte dolmayacak kadar uzundur (yavaş CI'da iş aynı süreçte ikinci kez
+ * alınmasın); ölümden sonra `expireActiveJobs` süreyi hemen doldurur.
  */
-const EXPIRE_SEC = 8;
+const EXPIRE_SEC = 60;
 const TEST_QUEUE = {
   ...MEDIA_QUEUE_OPTIONS[JOBS.itemProcess],
   expireInSeconds: EXPIRE_SEC,
@@ -128,6 +129,13 @@ describeDb('worker gerçek SIGKILL (N-34, K10)', () => {
         return n === ids.length;
       }
 
+      /** Ölen sürecin `active` işlerinin süresini doldurur (çalışan worker yokken çağrılır). */
+      async function expireActiveJobs(): Promise<void> {
+        await prisma.$executeRaw`
+          UPDATE pgboss.job SET started_on = started_on - interval '1 hour'
+           WHERE name = ${JOBS.itemProcess} AND state = 'active'`;
+      }
+
       /**
        * Worker'ı başlatır; kendiliğinden ölürse (SIGKILL) yeniden başlatır. Bütün kayıtlar
        * `PROCESSING`'den çıkınca son süreci durdurur. Ölümlerin sinyallerini döner.
@@ -161,32 +169,39 @@ describeDb('worker gerçek SIGKILL (N-34, K10)', () => {
           child.stderr.on('data', (d: Buffer) => {
             stderr += d.toString();
           });
+          // `exit` değil `close`: stderr sonuna kadar okunmadan ölüm nedeni kararlaştırılmasın.
           const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
-            child.once('exit', (code, signal) => resolve({ code, signal }));
+            child.once('close', (code, signal) => resolve({ code, signal }));
           });
-          for (;;) {
-            if (await settled(ids)) {
-              child.kill('SIGTERM');
-              await exited;
-              return deaths;
+          // Beklenmedik hatada (ör. sorgu hatası) çocuk geride kalıp sonraki dosyaların işlerini almasın.
+          try {
+            for (;;) {
+              if (await settled(ids)) {
+                child.kill('SIGTERM');
+                await exited;
+                return deaths;
+              }
+              const result = await Promise.race([exited, sleep(250).then(() => null)]);
+              if (Date.now() > deadline) {
+                child.kill('SIGKILL');
+                await exited;
+                throw new Error(`Süre doldu (${deaths.length} ölüm). stderr:\n${stderr}`);
+              }
+              if (result === null) continue;
+              const killed =
+                result.signal === 'SIGKILL' || (isWindows && result.code !== 0 && stderr === '');
+              if (!killed) {
+                throw new Error(
+                  `Worker beklenmedik biçimde çıktı (kod ${result.code}, sinyal ${result.signal}):\n${stderr}`,
+                );
+              }
+              deaths.push(result.signal);
+              if (deaths.length > 4) throw new Error('Çok fazla ölüm: çökme freni çalışmadı');
+              await expireActiveJobs();
+              break;
             }
-            const result = await Promise.race([exited, sleep(250).then(() => null)]);
-            if (Date.now() > deadline) {
-              child.kill('SIGKILL');
-              await exited;
-              throw new Error(`Süre doldu (${deaths.length} ölüm). stderr:\n${stderr}`);
-            }
-            if (result === null) continue;
-            const killed =
-              result.signal === 'SIGKILL' || (isWindows && result.code !== 0 && stderr === '');
-            if (!killed) {
-              throw new Error(
-                `Worker beklenmedik biçimde çıktı (kod ${result.code}, sinyal ${result.signal}):\n${stderr}`,
-              );
-            }
-            deaths.push(result.signal);
-            if (deaths.length > 4) throw new Error('Çok fazla ölüm: çökme freni çalışmadı');
-            break;
+          } finally {
+            if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
           }
         }
       }
@@ -213,13 +228,16 @@ describeDb('worker gerçek SIGKILL (N-34, K10)', () => {
         // Özel kilit hiçbir zaman başka bir sharp işiyle paylaşılmadı.
         expect(lines.filter((l) => l.exclusive).every((l) => l.active === 1)).toBe(true);
 
-        // B'nin ilk denemesi A'nın ilk ölümüne denk geldiyse (yavaş makinede gelmeyebilir; Kugisaki
-        // K10 Ö-2) komşu olarak öldü: sonraki denemesi özel modda ve kayıt sayaçsız `READY`,
-        // `open_attempts` = 1 (8.1 (b), (d)). Denk gelmediyse olağan biçimde işlendi (0).
-        const diedTogether = bLines.some((l) => l.spawn === 0);
-        expect(bLines.length).toBe(diedTogether ? 2 : 1);
+        // A, B'nin ilk süreçteki işaret satırını görmeden ölmez. B o sırada sürüyorsa komşu olarak öldü:
+        // sonraki denemesi özel modda ve kayıt sayaçsız `READY`, `open_attempts` = 1 (8.1 (b), (d)).
+        // B, A başlamadan bitmişse (Kugisaki K10 Ö-2) olağan biçimde işlendi (0). Ölçüt B'nin yeniden
+        // işlenmesidir.
+        expect(bLines[0]?.spawn).toBe(0);
+        const diedTogether = bLines.length > 1;
+        expect(bLines).toHaveLength(diedTogether ? 2 : 1);
         if (diedTogether) {
-          expect(bLines[0]).toMatchObject({ exclusive: false, active: 2 });
+          // Etkin iş sayısı denetlenmez: B satırını A kilidi almadan hemen önce yazmış olabilir.
+          expect(bLines[0]).toMatchObject({ spawn: 0, exclusive: false });
           expect(bLines[1]).toMatchObject({ exclusive: true, active: 1 });
           expect(bLines[1]!.spawn).toBeGreaterThan(0);
         }

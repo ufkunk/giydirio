@@ -3,10 +3,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { QueryClient, defaultShouldDehydrateQuery, type Query } from '@tanstack/react-query';
 import { ApiError, NetworkError } from '../api/errors.ts';
+import { watchPagedRefresh } from './pagedRefresh.ts';
 import { createOwnedPersister } from './persister.ts';
 
 export const QUERY_CACHE_STORAGE_KEY = 'kombin.query-cache';
-/** Kalıcı önbelleğin en uzun ömrü; `gcTime` bundan kısa olamaz. */
+/**
+ * Kalıcı önbelleğin en uzun ömrü; `gcTime` bundan kısa olamaz. Sorgu başına, `dataUpdatedAt`'tan
+ * sayılır (persister.ts): sorgunun sunucudan son yanıt aldığı an. Yereldeki kısmi ve iyimser
+ * yazmalar bu anı değiştirmez (patchCache.ts); sunucudan tam nesne gelen yazmalar yeniler.
+ */
 export const PERSIST_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /** Önbellek biçimi değişirse artırılır; eski kayıt okunmaz. */
 export const PERSIST_BUSTER = 'v1';
@@ -23,7 +28,7 @@ export function shouldRetry(failureCount: number, error: unknown): boolean {
 }
 
 export function createQueryClient(): QueryClient {
-  return new QueryClient({
+  const client = new QueryClient({
     defaultOptions: {
       queries: {
         gcTime: PERSIST_MAX_AGE_MS,
@@ -37,6 +42,8 @@ export function createQueryClient(): QueryClient {
       },
     },
   });
+  watchPagedRefresh(client);
+  return client;
 }
 
 /**
@@ -58,10 +65,24 @@ export function isPersistedQueryKey(key: readonly unknown[]): boolean {
   return !(head === 'social' && second === 'search');
 }
 
+/**
+ * Yenilemesi geçici bir nedenle (bağlantı, `5xx`, `429`) başarısız olan sorgunun son verisi diskte
+ * kalır (A19): kayıt her yazmada baştan yazıldığından yoksa silinir, sonraki bağlantısız açılış boş
+ * kalırdı. Diğer `4xx`'te kalmaz: sunucu içeriğin artık görülemeyeceğini söylüyor olabilir (silinen
+ * paylaşım, biten arkadaşlık). Diske hatasız ve bayat işaretli yazılır (persister.ts).
+ */
+function keepsLastData({ state }: Query): boolean {
+  if (state.status !== 'error' || state.data === undefined) return false;
+  const error: unknown = state.error;
+  if (error instanceof ApiError) return error.status >= 500 || error.status === 429;
+  return error instanceof NetworkError;
+}
+
 export const PERSIST_DEHYDRATE_OPTIONS = {
   shouldDehydrateMutation: () => false,
   shouldDehydrateQuery: (query: Query) =>
-    defaultShouldDehydrateQuery(query) && isPersistedQueryKey(query.queryKey),
+    isPersistedQueryKey(query.queryKey) &&
+    (defaultShouldDehydrateQuery(query) || keepsLastData(query)),
 } as const;
 
 /** Uygulamanın tek sorgu istemcisi (kök yerleşim kullanır). */
@@ -71,4 +92,5 @@ export const appQueryClient = createQueryClient();
 export const queryPersister = createOwnedPersister({
   storage: AsyncStorage,
   key: QUERY_CACHE_STORAGE_KEY,
+  maxAgeMs: PERSIST_MAX_AGE_MS,
 });

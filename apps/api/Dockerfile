@@ -11,7 +11,7 @@
 #   base      -> Node 22 (Debian bookworm slim) + openssl + ca-certificates
 #   deps      -> npm ci (api + contract + kök; mobile hariç; geliştirme bağımlılıkları dahil, lockfile'a birebir)
 #   build     -> prisma generate + tsc: packages/contract/dist ve apps/api/dist
-#   prod-deps -> yalnız @kombin/api'nin üretim bağımlılıkları (`--omit=dev`, devOptional'lar silinir)
+#   prod-deps -> yalnız @kombin/api'nin üretim bağımlılıkları (`--omit=dev`; devOptional ve kullanılmayanlar silinir)
 #   migrate-deps -> yalnız @kombin/api'nin bağımlılıkları, geliştirme dahil (Prisma CLI)
 #   migrate   -> `prisma migrate deploy` (Prisma CLI geliştirme bağımlılığıdır; runtime'da yoktur).
 #                Mimari 3.1 `kombin-migrate`: tek seferlik, api/worker'dan önce çalışıp çıkar.
@@ -71,9 +71,27 @@ COPY packages/contract/package.json packages/contract/
 # Lockfile'da `devOptional` işaretli paketler (@prisma/client'ın isteğe bağlı peer'i prisma CLI,
 # typescript ve zincirleri) `--omit=dev` ile silinmez; çalışma zamanında gerekmedikleri için açıkça
 # kaldırılır (Tomodachi apps/api/Dockerfile ile aynı yöntem). Migration ayrı `migrate` imajındadır.
+# `devOptional` işareti taşımadığı için bu süzgeçten kaçan, API'nin yüklemediği paketler (plan A35):
+#   react, react-dom, scheduler, @radix-ui -> Prisma Studio'nun (prisma CLI) kalıntısı; lockfile'da
+#       mobile da kullandığı için işaretsizdirler.
+#   @types, csstype, undici-types -> yalnız TypeScript bildirimleri (@types/pg: @prisma/adapter-pg).
+#   @img/sharp-*linuxmusl-* -> taban imaj glibc'dir. Lockfile'da `libc` alanı olmadığı için npm ikisini
+#       de kurar (`npm ci --libc=glibc` bu yüzden işe yaramaz).
+# Bilerek KALAN: @img/sharp-wasm32 (+ @emnapi, tslib; ~9 MB). Yerel ikili yüklenemezse (ör. x86-64-v2
+# olmayan sanal CPU) sharp buna düşer; sunucu CPU'sunda gerekmediği kanıtlanmadı.
+# Son iki node adımı denetimdir; tutmazsa derleme burada durur:
+#   1. API'nin bütün doğrudan bağımlılıkları yükleniyor mu (silinen bir paket ileride gerekirse).
+#   2. sharp gerçekten yerel glibc ikilisiyle mi çalışıyor: yüklenen modül @img/sharp-linux-<mimari>
+#      olmalı, wasm32 yüklenmemiş olmalı ve bir JPEG işlenebilmeli. Dosyanın var olması yetmez: ikili
+#      bozuksa ya da derleyen CPU x86-64-v2 değilse sharp hata vermeden yavaş wasm'a düşer.
 RUN npm ci --omit=dev --workspace @kombin/api \
   && node -e "const fs=require('node:fs');const l=require('./package-lock.json');for(const [p,m] of Object.entries(l.packages)){if(m.devOptional&&p.includes('node_modules/'))fs.rmSync(p,{recursive:true,force:true})}" \
   && rm -rf node_modules/.bin/prisma node_modules/.bin/tsc node_modules/.bin/tsserver \
+  && rm -rf node_modules/react node_modules/react-dom node_modules/scheduler node_modules/@radix-ui \
+       node_modules/@types node_modules/csstype node_modules/undici-types \
+       node_modules/@img/sharp-linuxmusl-* node_modules/@img/sharp-libvips-linuxmusl-* \
+  && node --input-type=module -e "import fs from 'node:fs';const d=JSON.parse(fs.readFileSync('apps/api/package.json','utf8')).dependencies;for(const n of Object.keys(d)){if(!n.startsWith('@kombin/'))await import(n==='@prisma/client'?'@prisma/client/runtime/client':n)}" \
+  && node --input-type=module -e "import sharp from 'sharp';import{createRequire}from'node:module';const m=Object.keys(createRequire('/app/package.json').cache).filter(p=>p.includes('/@img/sharp-'));const want='/@img/sharp-linux-'+process.arch+'/';if(!m.some(p=>p.includes(want)&&p.endsWith('.node'))||m.some(p=>p.includes('wasm32'))){console.error('HATA: sharp yerel ikiliyle yuklenmedi; beklenen '+want+', yuklenen: '+(m.join(', ')||'yok'));process.exit(1)}const jpg=await sharp({create:{width:64,height:64,channels:3,background:'red'}}).jpeg().toBuffer();const o=await sharp(jpg).resize(32).webp().toBuffer({resolveWithObject:true});if(o.info.format!=='webp'||o.info.width!==32)throw new Error('sharp donusumu yanlis');console.log('sharp yerel ikili tamam:',m.join(', '))" \
   && npm cache clean --force \
   && mkdir -p apps/api/node_modules packages/contract/node_modules
 

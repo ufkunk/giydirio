@@ -1,6 +1,7 @@
-// Sunucu komutları (sözleşme 19.1; mimari 7.2): `docker compose exec kombin-api node
-// --conditions=kombin-dist dist/cli.js <komut>`. K3'te iskelet + `check`; K8'de rol, yasaklı
-// kelime, kod ve deneme hesabı komutları; K10'da `queues` ve `banned-words import -`.
+// Sunucu komutları (sözleşme 19.1; mimari 7.2): `docker compose run --rm --no-deps -T kombin-api
+// node --conditions=kombin-dist dist/cli.js <komut>`. `exec` kullanılmaz: api'nin bellek sınırını
+// paylaşır ve onu öldürebilir (deploy.md 12). K3'te iskelet + `check`; K8'de rol, yasaklı kelime,
+// kod ve deneme hesabı komutları; K10'da `queues` ve `banned-words import -`.
 import { CITY_LIST_COMPLETE } from '@kombin/contract';
 import type { Config } from '../config.ts';
 import type { PrismaClient, Tx } from '../db.ts';

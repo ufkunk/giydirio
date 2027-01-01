@@ -1,11 +1,22 @@
 // `native-licenses-lib.mjs` saf parçalarının testleri (node:test). Jest koşusu bunu
 // `test/nativeLicenses.test.ts` içinden çalıştırır; tek başına: node --test scripts/native-licenses-lib.test.mjs
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { delimiter, join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import {
   IOS_NOT_SUPPORTED,
@@ -29,7 +40,7 @@ import {
   toSection,
   undoPrebuildScripts,
 } from './native-licenses-lib.mjs';
-import { InterruptedError, gradleReport } from './scan-native-licenses.mjs';
+import { InterruptedError, gradleReport, run } from './scan-native-licenses.mjs';
 
 /** Paketteki tam Apache-2.0 metni (madde 4(c) "(c) You must retain ..." satırı dahil). */
 const APACHE_FULL = readFileSync(
@@ -906,12 +917,25 @@ describe("prebuild'in package.json değişikliği", () => {
     assert.match(result.warnings[0], /koşu sırasında düzenlenmiş/);
   });
 
-  it('prebuild izi yoksa ya da JSON yarımsa dosyaya dokunulmaz', () => {
+  it('yarım ya da boş kalan dosya koşudan önceki içerikle onarılır (K-1)', async () => {
+    for (const broken of [prebuilt().slice(0, 40), '']) {
+      const result = await scan((path) => {
+        writeFileSync(path, broken);
+        throw new Error('prebuild kesildi');
+      });
+      assert.equal(result.text, BEFORE);
+      assert.equal(result.error.message, 'prebuild kesildi');
+      assert.equal(result.warnings.length, 1);
+      assert.match(result.warnings[0], /koşudan önceki içerik geri yazıldı/);
+    }
+  });
+
+  it('prebuild izi yoksa ya da dosya koşudan önce de geçersizse dokunulmaz', () => {
     const edited = BEFORE.replace('"jest"', '"jest --ci"');
     assert.deepEqual(undoPrebuildScripts(BEFORE, edited), { status: 'untouched', text: edited });
-    assert.deepEqual(undoPrebuildScripts(BEFORE, '{ "name"'), {
+    assert.deepEqual(undoPrebuildScripts('{ "name"', prebuilt()), {
       status: 'unreadable',
-      text: '{ "name"',
+      text: prebuilt(),
     });
     // Komut koşudan önce de `expo run:android` ise prebuild'in değişikliği sayılmaz.
     const already = BEFORE.replace('expo start --android', 'expo run:android');
@@ -919,6 +943,250 @@ describe("prebuild'in package.json değişikliği", () => {
       status: 'restored',
       text: already,
     });
+  });
+});
+
+describe('run(): gerçek alt süreç (K-3, K-4)', () => {
+  const windows = process.platform === 'win32';
+  let dir = '';
+  before(() => {
+    dir = mkdtempSync(join(tmpdir(), 'kombin run-')); // boşluklu yol: tırnaklama da sınanır
+  });
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const script = (name, source) => {
+    const path = join(dir, name);
+    writeFileSync(path, source);
+    return path;
+  };
+  const failure = (name, source) =>
+    run(process.execPath, [script(name, source)], dir, 'Deneme').then(
+      () => assert.fail('hata bekleniyordu'),
+      (error) => error,
+    );
+
+  it('başarı: argüman ve çalışma klasörü alt sürece geçer, sinyal dinleyicisi kalmaz', async () => {
+    const listeners = process.listenerCount('SIGTERM');
+    const path = script(
+      'basari.cjs',
+      "require('node:fs').writeFileSync('sonuc.txt', process.argv[2]);",
+    );
+    await run(process.execPath, [path, 'iki kelime'], dir, 'Deneme');
+    assert.equal(readFileSync(join(dir, 'sonuc.txt'), 'utf8'), 'iki kelime');
+    assert.equal(process.listenerCount('SIGTERM'), listeners);
+  });
+
+  it('hata kodu mesajda; olağan hatada exitCode boştur (betik 1 ile çıkar)', async () => {
+    const error = await failure('hata.cjs', 'process.exit(3);');
+    assert.equal(error.message, 'Deneme başarısız (çıkış 3).');
+    assert.equal(error.exitCode, undefined);
+  });
+
+  it('sinyali yakalayıp 130 / 143 ile çıkan alt sürecin kodu korunur', async () => {
+    for (const code of [130, 143]) {
+      const error = await failure(`kod-${code}.cjs`, `process.exit(${code});`);
+      assert.equal(error.exitCode, code);
+    }
+  });
+
+  it('Windows: Ctrl+C çıkış kodu 130 olur', { skip: !windows }, async () => {
+    const error = await failure('ctrl-c.cjs', 'process.exit(0xc000013a | 0);');
+    assert.equal(error.exitCode, 130);
+  });
+
+  // Windows'ta POSIX sinyali yok: öldürülen süreç sinyal adı değil, düz çıkış kodu verir.
+  it('POSIX: sinyalle ölen alt süreç 128 + sinyal numarası verir', { skip: windows }, async () => {
+    for (const [signal, code] of [
+      ['SIGINT', 130],
+      ['SIGTERM', 143],
+    ]) {
+      const error = await failure(
+        `${signal}.cjs`,
+        `process.kill(process.pid, '${signal}'); setTimeout(() => {}, 10_000);`,
+      );
+      assert.equal(error.message, `Deneme başarısız (çıkış ${signal}).`);
+      assert.equal(error.exitCode, code);
+    }
+  });
+
+  it('POSIX: betiğe gelen SIGTERM alt sürece iletilir, kod 143', { skip: windows }, async () => {
+    const child = script(
+      'bekle.cjs',
+      `process.on('SIGTERM', () => process.exit(0));
+setTimeout(() => {}, 10_000);
+console.log('HAZIR');`,
+    );
+    const scan = pathToFileURL(join(import.meta.dirname, 'scan-native-licenses.mjs')).href;
+    const driver = script(
+      'surucu.mjs',
+      `import { run } from ${JSON.stringify(scan)};
+run(process.execPath, [${JSON.stringify(child)}], ${JSON.stringify(dir)}, 'Deneme').then(
+  () => process.exit(0),
+  (error) => process.exit(error.exitCode ?? 1),
+);`,
+    );
+    const running = spawn(process.execPath, [driver], { stdio: ['ignore', 'pipe', 'inherit'] });
+    running.stdout.on('data', (chunk) => {
+      if (String(chunk).includes('HAZIR')) running.kill('SIGTERM');
+    });
+    const code = await new Promise((done) => running.once('close', done));
+    assert.equal(code, 143);
+  });
+});
+
+/**
+ * Betiğin kendisi geçici bir uygulama klasöründe koşar; `npx` ve `gradlew` sahte ama gerçek
+ * süreçlerdir. Sahte süreç aldığı sinyalleri dosyaya yazar; test onlara bakar.
+ */
+describe('kesilme zinciri uçtan uca: sinyal, alt süreç, package.json, çıkış kodu', () => {
+  const windows = process.platform === 'win32';
+  const BEFORE =
+    '{ "scripts": { "android": "expo start --android", "ios": "expo start --ios" } }\n';
+  const FAKE = `
+const { appendFileSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { FAKE_ROOT: root, FAKE_MODE: mode } = process.env;
+const prebuild = () => {
+  if (mode === 'gradle') return;
+  const scripts = { android: 'expo run:android', ios: 'expo run:ios' };
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts }, null, 2));
+};
+let stopping = false;
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, () => {
+    appendFileSync(join(root, 'sinyaller.txt'), signal + ' ');
+    if (stopping) return;
+    stopping = true;
+    // Kapanırken bir kez daha yazar: betik, alt süreç bittikten sonra da geri almalıdır.
+    setTimeout(() => { prebuild(); process.exit(0); }, mode === 'yavas' ? 2500 : 50);
+  });
+}
+prebuild();
+if (mode === 'kod-130') process.exit(130);
+setTimeout(() => process.exit(9), 15_000);
+console.log('HAZIR');
+`;
+
+  /** `interrupt(süreç)` alt süreç hazır olunca bir kez çağrılır. */
+  async function scan({ mode = '', args = [], interrupt = () => {}, detached = false }) {
+    // Betik yalnız kendi gerçek yoluyla çağrılınca koşar (macOS'ta tmpdir sembolik bağdır).
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'kombin-kesilme-')));
+    let running = null;
+    try {
+      for (const name of ['scripts', 'bin', 'android']) mkdirSync(join(root, name));
+      for (const name of [
+        'scan-native-licenses.mjs',
+        'native-licenses-lib.mjs',
+        'build-licenses.mjs',
+      ]) {
+        copyFileSync(join(import.meta.dirname, name), join(root, 'scripts', name));
+      }
+      writeFileSync(join(root, 'package.json'), BEFORE);
+      const fake = join(root, 'sahte.cjs');
+      writeFileSync(fake, FAKE);
+      if (windows) {
+        const batch = `@"${process.execPath}" "${fake}"\r\n@exit /b %ERRORLEVEL%\r\n`;
+        writeFileSync(join(root, 'bin', 'npx.cmd'), batch);
+      } else {
+        const shell = `#!/bin/sh\nexec "${process.execPath}" "${fake}"\n`;
+        writeFileSync(join(root, 'bin', 'npx'), shell, { mode: 0o755 });
+        writeFileSync(join(root, 'android', 'gradlew'), shell, { mode: 0o755 });
+      }
+      const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === 'PATH');
+      const script = join(root, 'scripts', 'scan-native-licenses.mjs');
+      running = spawn(process.execPath, [script, ...args], {
+        cwd: root,
+        detached,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          [pathKey]: `${join(root, 'bin')}${delimiter}${process.env[pathKey]}`,
+          FAKE_ROOT: root,
+          FAKE_MODE: mode,
+        },
+      });
+      let stdout = '';
+      let stderr = '';
+      let interrupted = false;
+      running.stdout.on('data', (chunk) => {
+        stdout += chunk;
+        if (interrupted || !stdout.includes('HAZIR')) return;
+        interrupted = true;
+        interrupt(running);
+      });
+      running.stderr.on('data', (chunk) => (stderr += chunk));
+      // 'close', borular kapanınca gelir: alt süreç de bitmiş demektir.
+      const [code, signal] = await new Promise((done, reject) => {
+        running.once('error', reject);
+        running.once('close', (...result) => done(result));
+      });
+      const log = join(root, 'sinyaller.txt');
+      return {
+        code,
+        signal,
+        stdout,
+        stderr,
+        packageJson: readFileSync(join(root, 'package.json'), 'utf8'),
+        received: existsSync(log) ? readFileSync(log, 'utf8').trim().split(' ') : [],
+      };
+    } finally {
+      running?.kill('SIGKILL');
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it('alt süreç 130 ile biterse package.json geri yazılır, betik 130 ile çıkar', async () => {
+    const result = await scan({ mode: 'kod-130' });
+    assert.equal(result.code, 130, result.stderr);
+    assert.match(result.stderr, /expo prebuild başarısız \(çıkış 130\)/);
+    assert.equal(result.packageJson, BEFORE);
+    assert.doesNotMatch(result.stdout, /gradlew/);
+  });
+
+  // SIGHUP alt sürece SIGTERM olarak gider (npx SIGHUP'ı iletmeyebilir); çıkış kodu 129 kalır.
+  for (const [name, forwarded, code] of [
+    ['SIGINT', 'SIGINT', 130],
+    ['SIGHUP', 'SIGTERM', 129],
+    ['SIGTERM', 'SIGTERM', 143],
+  ]) {
+    const title = `POSIX: yalnız betiğe gelen ${name}, ${forwarded} olarak iletilir, kod ${code}`;
+    it(title, { skip: windows }, async () => {
+      const result = await scan({ interrupt: (running) => running.kill(name) });
+      assert.deepEqual(result.received, [forwarded]);
+      assert.deepEqual([result.code, result.signal], [code, null], result.stderr);
+      assert.match(result.stderr, new RegExp(`Tarama kesildi \\(${name}\\)`));
+      assert.equal(result.packageJson, BEFORE);
+      assert.doesNotMatch(result.stdout, /gradlew/);
+    });
+  }
+
+  it('POSIX: Gradle adımında da iletilir, kod 130', { skip: windows }, async () => {
+    const result = await scan({
+      mode: 'gradle',
+      args: ['--skip-prebuild'],
+      interrupt: (running) => running.kill('SIGINT'),
+    });
+    assert.deepEqual(result.received, ['SIGINT']);
+    assert.deepEqual([result.code, result.signal], [130, null], result.stderr);
+    assert.equal(result.packageJson, BEFORE);
+  });
+
+  // Uçbirimdeki Ctrl+C gibi: sinyal süreç grubunun tamamına gider.
+  const ctrlC = (running) => process.kill(-running.pid, 'SIGINT');
+
+  it('POSIX: Ctrl+C alt sürece ikinci kez gitmez', { skip: windows }, async () => {
+    const result = await scan({ detached: true, interrupt: ctrlC });
+    assert.deepEqual(result.received, ['SIGINT']);
+    assert.deepEqual([result.code, result.signal], [130, null], result.stderr);
+    assert.equal(result.packageJson, BEFORE);
+  });
+
+  it('POSIX: Ctrl+C sonrası yavaş kapanan alt süreç beklenir', { skip: windows }, async () => {
+    const result = await scan({ mode: 'yavas', detached: true, interrupt: ctrlC });
+    // Bekleme dolunca bir kez daha iletilir; sonuç değişmez.
+    assert.deepEqual(result.received, ['SIGINT', 'SIGINT']);
+    assert.deepEqual([result.code, result.signal], [130, null], result.stderr);
+    assert.equal(result.packageJson, BEFORE);
   });
 });
 

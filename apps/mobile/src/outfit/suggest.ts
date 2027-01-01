@@ -3,6 +3,7 @@
 import { seasonFromTempMax, type Me, type SuggestionsResponse } from '@kombin/contract';
 import type { QueryClient } from '@tanstack/react-query';
 import type { useRouter } from 'expo-router';
+import { patchQueryData } from '../query/patchCache.ts';
 import { ME_QUERY_KEY } from '../session/userData.ts';
 import { intake } from '../upload/intake.ts';
 import { WARDROBE_KEYS } from '../wardrobe/api.ts';
@@ -28,7 +29,7 @@ export async function runSuggestions(
     return 'failed';
   }
   // Sunucu `lastActivity`'yi öneri isteğinde kendisi günceller (6.5); önbellek de aynı olsun.
-  client.setQueryData<Me>(ME_QUERY_KEY, (old) =>
+  patchQueryData<Me>(client, ME_QUERY_KEY, (old) =>
     old ? { ...old, preferences: { ...old.preferences, lastActivity: input.activity } } : old,
   );
   if (response.status === 'EMPTY_WARDROBE') {

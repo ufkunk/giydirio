@@ -4,7 +4,8 @@
 // kapatır (S-02 ile aynı).
 // - Destek satırı: `details.supportEmail` (yoksa `meta.supportEmail`); dokununca e-posta uygulaması.
 //   Adres hiç yoksa satır gösterilmez (yalnız sunucu yapılandırması eksikken olur, sözleşme 4.2).
-// - "Çıkış": onaysız; askı durumu ve telefondaki bilgiler temizlenir, H-01'e dönülür.
+// - "Çıkış": onaysız; askı durumu ve hesap akışının bilgileri temizlenir, H-01'e dönülür. Başka
+//   hesabın bekleyen kuyruğuna dokunulmaz (account/accountActions.ts).
 // - "Hesabımı sil": Y-08 oturumsuz formu (5.8; e-posta/kullanıcı adı girişte yazılanla dolu, askı
 //   uyarısıyla), tam ekran pencerede (account/AccountDeletionHost.tsx). Başarıda askı durumu ve
 //   telefondaki bilgiler silinir, H-01 "Hesabın ve verilerin silindi…" kutusuyla açılır.

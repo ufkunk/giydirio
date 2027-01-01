@@ -11,6 +11,7 @@ import { onlineManager } from '@tanstack/react-query';
 import { File } from 'expo-file-system';
 import { useSyncExternalStore } from 'react';
 import { appQueryClient } from '../query/queryClient.ts';
+import { registerUserDataCleaner } from '../session/userData.ts';
 import { WARDROBE_KEYS, duplicateCheck, fetchStats } from '../wardrobe/api.ts';
 import { UPLOAD_TEXTS } from '../wardrobe/texts.ts';
 import {
@@ -20,6 +21,7 @@ import {
   type PickResult,
   type PickedAsset,
 } from './prepare.ts';
+import { rateLimitWaitMs } from './engine.ts';
 import { uploadQueue } from './queue.ts';
 import type { PreparedPhoto, RejectedEntry } from './types.ts';
 
@@ -126,6 +128,8 @@ export class Intake {
 
     let existing: Set<string>;
     let room: number | null = null;
+    // Kuyruğa istek gönderilirken de yanıt gelince de bakılır (motorla aynı, rev. 16.42).
+    const queuedAtSend = this.deps.queue.queuedHashes();
     try {
       const [hashes, stats] = await Promise.all([
         this.deps.duplicateCheck(prepared.photos.map((photo) => photo.sourceHash)),
@@ -135,13 +139,21 @@ export class Intake {
       if (stats) {
         room = Math.max(0, stats.limit - stats.total - this.deps.queue.pendingLocalCount());
       }
-    } catch {
+    } catch (error) {
       if (run !== this.run) {
         for (const photo of prepared.photos) this.safeDelete(photo.fileUri);
         return 'cancelled';
       }
-      // Bağlantı koptu veya sunucu hatası: denetim motorda, ilk gönderimden önce yeniden yapılır.
-      this.enqueueAll(prepared.photos, prepared.rejected, [], picked.overLimit, false);
+      // Bağlantı koptu veya sunucu hatası: denetim motorda, ilk gönderimden önce yeniden yapılır
+      // (`429`'da `Retry-After` dolunca).
+      this.enqueueAll(
+        prepared.photos,
+        prepared.rejected,
+        [],
+        picked.overLimit,
+        false,
+        rateLimitWaitMs(error),
+      );
       return 'queued';
     }
     if (run !== this.run) {
@@ -149,7 +161,7 @@ export class Intake {
       return 'cancelled';
     }
 
-    const queued = this.deps.queue.queuedHashes();
+    const queued = new Set([...queuedAtSend, ...this.deps.queue.queuedHashes()]);
     const duplicateIds = prepared.photos
       .filter((photo) => existing.has(photo.sourceHash) || queued.has(photo.sourceHash))
       .map((photo) => photo.id);
@@ -214,12 +226,14 @@ export class Intake {
     fullRejected: readonly RejectedEntry[],
     batchLimitNotice: boolean,
     duplicateChecked: boolean,
+    waitMs: number | null = null,
   ): void {
     this.deps.queue.enqueue(photos, {
       duplicateChecked,
       rejected,
       fullRejected,
       batchLimitNotice,
+      waitMs,
     });
     this.set({ kind: 'idle' });
   }
@@ -247,6 +261,9 @@ export const intake = new Intake({
     if (file.exists) file.delete();
   },
 });
+
+// Kuyruğa verilmemiş seçim oturumla birlikte biter; sonraki oturuma taşınmaz.
+registerUserDataCleaner(() => intake.cancel());
 
 export function useIntake(): IntakeState {
   return useSyncExternalStore(intake.subscribe, intake.getSnapshot, intake.getSnapshot);

@@ -50,7 +50,10 @@ jobs:
   check:
     name: Typecheck, lint, biçim, test, build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Beklenen süre değil, takılma sınırı. Zamanlama testleri (3 x 180 sn, birer yeniden deneme) ve SIGKILL
+    # testleri (2 x 180 sn) kendi sınırlarına dayanırsa tek başına 24 dk eder; iş 20 dk'da kesilseydi hangi
+    # testin takıldığı görünmezdi. İlk yeşil koşunun süresine göre yeniden bakılır (kota S-178).
+    timeout-minutes: 30
     concurrency:
       group: kombin-ci-check-${{ github.workflow == 'Deploy' && format('deploy-{0}', github.run_id) || github.ref }}
       cancel-in-progress: ${{ github.workflow != 'Deploy' }}
@@ -181,8 +184,13 @@ jobs:
               echo "$k=$(openssl rand -base64 48 | tr -d '\n')"
             done
           } > "$env_file"
-          # Üretim compose'unun verdiği kısıtlarla aynı (mimari 3.1).
+          # Üretim compose'undaki `x-hardening` ile aynı: uid 1000, salt okunur kök, yetkisiz (mimari 3.1).
+          # Burada OLMAYANLAR (bu test onları denemez): `init`, /tmp 64 MB sınırı, bellek/swap, CPU ve pid
+          # sınırları, Postgres ayarları, ağ ayrımı. Kaynak: infra/docker-compose.prod.yml.
           harden=(--user 1000:1000 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges)
+          # Kök salt okunur: api ve worker açılışta /data/media altına klasör açar, üretimdeki gibi ortak
+          # volume ister (yoksa EROFS ile çıkarlar). Boş volume imajdaki sahipliği (uid 1000) alır.
+          media=(-v kombin-ci-media:/data/media)
 
           docker network create kombin-ci-net > /dev/null
           docker run -d --name kombin-postgres --network kombin-ci-net \
@@ -200,7 +208,8 @@ jobs:
           docker run --rm --network kombin-ci-net "${harden[@]}" -e DATABASE_URL="$db_url" kombin-migrate:ci
 
           echo "--- api"
-          docker run -d --name kombin-api --network kombin-ci-net "${harden[@]}" --env-file "$env_file" kombin-api:ci > /dev/null
+          docker run -d --name kombin-api --network kombin-ci-net "${harden[@]}" "${media[@]}" \
+            --env-file "$env_file" kombin-api:ci > /dev/null
           status=starting
           for _ in $(seq 130); do
             status=$(docker inspect -f '{{.State.Health.Status}}' kombin-api)
@@ -215,11 +224,13 @@ jobs:
           fi
 
           echo "--- cli"
-          docker exec kombin-api node --conditions=kombin-dist dist/cli.js check
+          # Üretimdeki `kdc run --rm --no-deps -T` gibi ayrı konteyner (exec api'nin bellek sınırını paylaşır).
+          docker run --rm --network kombin-ci-net "${harden[@]}" "${media[@]}" --env-file "$env_file" \
+            kombin-api:ci node --conditions=kombin-dist dist/cli.js check
 
           echo "--- worker"
-          docker run -d --name kombin-worker --network kombin-ci-net "${harden[@]}" --env-file "$env_file" \
-            --no-healthcheck kombin-api:ci node --conditions=kombin-dist dist/worker.js > /dev/null
+          docker run -d --name kombin-worker --network kombin-ci-net "${harden[@]}" "${media[@]}" \
+            --env-file "$env_file" --no-healthcheck kombin-api:ci node --conditions=kombin-dist dist/worker.js > /dev/null
           # Log önce değişkene alınır (pipefail + `grep -q` erken çıkışı yanlış hata vermesin).
           worker_log=''
           for _ in $(seq 115); do
@@ -239,5 +250,6 @@ jobs:
         if: always()
         run: |
           docker rm -f kombin-worker kombin-api kombin-postgres > /dev/null 2>&1 || true
+          docker volume rm kombin-ci-media > /dev/null 2>&1 || true
           docker network rm kombin-ci-net > /dev/null 2>&1 || true
           rm -f "$RUNNER_TEMP/kombin.env"

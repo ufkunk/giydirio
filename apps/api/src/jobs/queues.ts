@@ -1,6 +1,11 @@
 // pg-boss iş adları (sözleşme 19.2; mimari 7.3). Adlar teknik addır, değişmez.
 import { PgBoss } from 'pg-boss';
-import { POOL_SIZE, pgSessionOptions } from './constants.ts';
+import {
+  BOSS_MAINTENANCE_SEC,
+  BOSS_SUPERVISE_SEC,
+  POOL_SIZE,
+  pgSessionOptions,
+} from './constants.ts';
 
 export const JOBS = {
   itemProcess: 'item.process',
@@ -33,6 +38,8 @@ export function createBoss(connectionString: string, role: BossRole): PgBoss {
     application_name: `kombin-boss-${role}`,
     schedule: role === 'worker',
     supervise: role === 'worker',
+    superviseIntervalSeconds: BOSS_SUPERVISE_SEC,
+    maintenanceIntervalSeconds: BOSS_MAINTENANCE_SEC,
     // Komut örnek kaydı yazmaz: `queues delete` canlı api/worker kaydını arar (K10 Ö-1).
     ...(role === 'cli' ? { migrate: false, registerInstance: false } : {}),
     options: pgSessionOptions(role),

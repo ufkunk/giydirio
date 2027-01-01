@@ -6,13 +6,15 @@
 //     transaction'ında yazılır (pg-boss `db` seçeneği): kayıt ile iş birlikte commit edilir ya da
 //     birlikte geri alınır; hata çağırana atılır (transaction geri alınır, uç `500`).
 import type { PgBoss } from 'pg-boss';
-import type { Tx } from '../db.ts';
+import type { PrismaClient, Tx } from '../db.ts';
 import { JOBS, type JobName } from './queues.ts';
 
 /** E-posta işlerinin verisi (sözleşme 19.2). */
 export type EmailCodeJob = {
   to: string;
   code: string;
+  /** Kodun bitiş anı (`verification_codes.expires_at`, ISO 8601); geçtiyse e-posta gönderilmez. */
+  codeExpiresAt: string;
   purpose: 'EMAIL_VERIFY' | 'PASSWORD_RESET';
   /** Kayıt kaynaklı mı (günlük kayıt payına sayılır, mimari 4.5). */
   registration: boolean;
@@ -63,14 +65,18 @@ export interface EnqueueOptions {
 }
 
 /**
- * Transaction içinde gönderilebilen işler: medya ve `ops.measure`'ın sahip uyarısı (olay satırıyla
- * birlikte commit edilir; K8 inceleme K-5).
+ * Transaction içinde gönderilebilen işler: medya ve sahibin işletim uyarısı (`ops/alerts.ts`; olay
+ * satırıyla birlikte commit edilir; K8 inceleme K-5).
  */
 export type TxJob =
   | typeof JOBS.itemProcess
   | typeof JOBS.itemCutout
   | typeof JOBS.shareProcess
   | typeof JOBS.emailAlert;
+
+/** Deneme sayacı olan medya işleri (parça, kesik görüntü, paylaşım). */
+export type AttemptJob =
+  typeof JOBS.itemProcess | typeof JOBS.itemCutout | typeof JOBS.shareProcess;
 
 export interface JobQueue {
   enqueue<N extends EnqueueableJob>(name: N, data: JobPayloads[N], options?: EnqueueOptions): void;
@@ -81,7 +87,26 @@ export interface JobQueue {
     data: JobPayloads[N],
     options?: EnqueueOptions,
   ): Promise<void>;
+  /**
+   * Kaydı silinen işe, iş o an `active` ise silen kişinin kimliğini yazar (8.8 "Çökmüş kaydın
+   * silinmesi"). `false`: etkin iş yok, yani süren bir deneme olamaz.
+   */
+  markDeletedInTx(tx: Tx, name: AttemptJob, recordId: string, ownerId: string): Promise<boolean>;
+  /**
+   * `active` işin işaretindeki kişiyi okur ve işareti kaldırır; yoksa `null`. Çökme sayılırken (iki kez
+   * sayılmasın) ve deneme kontrollü bitince (hiç sayılmasın, kimlik kalmasın) kullanılır.
+   */
+  takeDeletedOwner(tx: Tx, name: AttemptJob, recordId: string): Promise<string | null>;
+  /** Kişinin silinmiş ama denemesinin sonucu henüz belli olmayan kayıt sayısı (20 sınırına girer). */
+  countUnsettledDeletions(db: PrismaClient | Tx, ownerId: string): Promise<number>;
 }
+
+const RECORD_KEY: Readonly<Record<AttemptJob, 'itemId' | 'shareId'>> = {
+  [JOBS.itemProcess]: 'itemId',
+  [JOBS.itemCutout]: 'itemId',
+  [JOBS.shareProcess]: 'shareId',
+};
+const ATTEMPT_JOBS = Object.keys(RECORD_KEY) as AttemptJob[];
 
 /** pg-boss `IDatabase`: SQL'i Prisma transaction bağlantısında çalıştırır. */
 function txDatabase(tx: Tx) {
@@ -125,6 +150,35 @@ export function createBossQueue(
         db: txDatabase(tx),
       });
     },
+    // İşaret iş verisinde durur: pg-boss süresi dolan işi yeniden denerken `data`'yı aynen taşır.
+    async markDeletedInTx(tx, name, recordId, ownerId) {
+      const marked = await tx.$executeRaw`
+        UPDATE pgboss.job
+           SET data = data || jsonb_build_object('deletedOwnerId', ${ownerId}::text)
+         WHERE name = ${name} AND state = 'active'
+           AND data->>${RECORD_KEY[name]}::text = ${recordId}`;
+      return marked > 0;
+    },
+    async takeDeletedOwner(tx, name, recordId) {
+      const [job] = await tx.$queryRaw<{ id: string; owner: string }[]>`
+        SELECT id, data->>'deletedOwnerId' AS owner FROM pgboss.job
+         WHERE name = ${name} AND state = 'active'
+           AND data->>${RECORD_KEY[name]}::text = ${recordId}
+           AND data->>'deletedOwnerId' IS NOT NULL
+         LIMIT 1 FOR UPDATE`;
+      if (!job) return null;
+      await tx.$executeRaw`
+        UPDATE pgboss.job SET data = data - 'deletedOwnerId'::text
+         WHERE name = ${name} AND id = ${job.id}::uuid`;
+      return job.owner;
+    },
+    async countUnsettledDeletions(db, ownerId) {
+      const [row] = await db.$queryRaw<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM pgboss.job
+         WHERE name = ANY(${ATTEMPT_JOBS}::text[]) AND state IN ('active', 'retry')
+           AND data->>'deletedOwnerId' = ${ownerId}`;
+      return row?.n ?? 0;
+    },
   };
 }
 
@@ -167,6 +221,55 @@ export class MemoryJobQueue implements JobQueue {
     }
     this.jobs.push({ name, data, options });
     return Promise.resolve();
+  }
+
+  /**
+   * Test: alınmış ve sonuçlanmamış işler (pg-boss `active` / `retry`); `owner` silen kişinin işareti.
+   * İşaret pg-boss'taki gibi iki durumda da korunur ama yalnız `active` iken yazılır ve okunur.
+   */
+  private readonly unsettled = new Map<
+    string,
+    { state: 'active' | 'retry'; owner: string | null }
+  >();
+
+  /** İş alındı (ilk kez veya yeniden denemede). */
+  setActive(name: AttemptJob, recordId: string): void {
+    const key = `${name}:${recordId}`;
+    this.unsettled.set(key, { state: 'active', owner: this.unsettled.get(key)?.owner ?? null });
+  }
+
+  /** Deneme hatayla bitti, iş yeniden denenecek. */
+  setRetry(name: AttemptJob, recordId: string): void {
+    const job = this.unsettled.get(`${name}:${recordId}`);
+    if (job) job.state = 'retry';
+  }
+
+  /** İş tamamlandı veya denemeleri tükendi. */
+  settle(name: AttemptJob, recordId: string): void {
+    this.unsettled.delete(`${name}:${recordId}`);
+  }
+
+  private activeJob(name: AttemptJob, recordId: string) {
+    const job = this.unsettled.get(`${name}:${recordId}`);
+    return job?.state === 'active' ? job : null;
+  }
+
+  markDeletedInTx(_tx: Tx, name: AttemptJob, recordId: string, ownerId: string): Promise<boolean> {
+    const job = this.activeJob(name, recordId);
+    if (job) job.owner = ownerId;
+    return Promise.resolve(job !== null);
+  }
+
+  takeDeletedOwner(_tx: Tx, name: AttemptJob, recordId: string): Promise<string | null> {
+    const job = this.activeJob(name, recordId);
+    const owner = job?.owner ?? null;
+    if (job) job.owner = null;
+    return Promise.resolve(owner);
+  }
+
+  countUnsettledDeletions(_db: PrismaClient | Tx, ownerId: string): Promise<number> {
+    const marked = [...this.unsettled.values()].filter((job) => job.owner === ownerId);
+    return Promise.resolve(marked.length);
   }
 
   /** Belirli bir adrese giden son kod e-postası. */

@@ -18,6 +18,7 @@ import { MessageBox } from '../components/MessageBox.tsx';
 import { requestBlock } from '../moderation/BlockDialog.tsx';
 import { isFriendInCache } from '../moderation/cache.ts';
 import { BLOCK_TEXTS, REPORT_TEXTS } from '../moderation/texts.ts';
+import { restartRefresh } from '../query/patchCache.ts';
 import { useSinglePush } from '../settings/useSinglePush.ts';
 import { useTheme } from '../theme/theme.ts';
 import { sizes, spacing, typography } from '../theme/tokens.ts';
@@ -115,6 +116,7 @@ export function useShareActions(options: {
       setConfirm(null);
       updateShareEverywhere(client, share.id, () => null);
       client.removeQueries({ queryKey: SHARE_KEYS.share(share.id) });
+      restartRefresh(client, SHARE_KEYS.feed);
       void client.invalidateQueries({ queryKey: SHARE_KEYS.myRoot });
       void client.invalidateQueries({ queryKey: WEAR_KEYS.wearLogs });
       if (showToast) showToast(T.deleted);

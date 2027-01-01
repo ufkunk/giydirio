@@ -31,6 +31,15 @@ export function pairKey(value: string, ip: string): string {
   return `${value}\u0000${normalizeIp(ip)}`;
 }
 
+/**
+ * Eşit iş dolgusunun anahtar öneki (1.11): bir yol sayaç yazarken öbürü yazmıyorsa, yazmayan yol aynı
+ * kurala aynı yazıyı bu önekli anahtara yapar (commit süresi hesabın varlığını sızdırmasın). Özeti
+ * gerçek anahtarınkinden farklıdır (`GLOBAL` türünde de, `RateLimiter.keyHash`): gerçek sayacı artırmaz,
+ * sınır, sıkı mod veya e-posta doğurmaz. Tek okunduğu yer 5.4'tür: dolgu sayacı 50'ye varınca yalnız
+ * bir dolgu yazısı daha yapılır. Satır, süresi dolunca saatlik temizlikte silinir.
+ */
+export const EQUAL_WORK_PAD = 'esit-is:';
+
 /** /24 bloğu (IPv4) veya /64 öneki (IPv6): kayıt sıkı modu (mimari 4.3). */
 export function networkBlockKey(ip: string): string {
   const n = normalizeIp(ip);

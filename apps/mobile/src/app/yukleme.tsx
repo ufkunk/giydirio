@@ -291,7 +291,9 @@ function QueueView() {
                 testID={`row-${entry.id}`}
                 fileName={entry.fileName}
                 fileUri={entry.fileUri}
-                status={entry.duplicateChecked ? T.queued : `${T.duplicatePending} ${T.queued}`}
+                status={
+                  online || entry.duplicateChecked ? T.queued : `${T.duplicatePending} ${T.queued}`
+                }
                 tone="muted"
               />
             ))}

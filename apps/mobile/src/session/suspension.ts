@@ -1,7 +1,7 @@
 // Askıdaki hesap (S-06; sözleşme 1.4, 5.4). Doğru şifreyle girişte `403 ACCOUNT_SUSPENDED` gelir,
 // jeton verilmez. Bu durum YALNIZ BELLEKTE tutulur: oturum yoktur, uygulama kapanınca biter (kişi
 // yeniden girişte yine S-06'yı görür). Destek adresi `details.supportEmail`'den gelir.
-// "Çıkış" bu durumu ve telefondaki bilgileri temizler, H-01'e dönülür.
+// "Çıkış" bu durumu ve hesap akışının bilgilerini temizler, H-01'e dönülür.
 import { useSyncExternalStore } from 'react';
 
 export interface Suspension {

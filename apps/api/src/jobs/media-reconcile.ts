@@ -6,14 +6,21 @@
 //       kararı insan işidir (yedekten geri dönüş vb.).
 //   (3) Sahipsiz dosya: kalıcı klasörlerde (`items`, `cutouts`, `shares`, `copies`) olup
 //       `media_files` satırı olmayan ve 24 saatten eski dosyalar silinir. 24 saat payı, satırı henüz
-//       commit edilmemiş bir işin dosyasını korur (dosyalar commit'ten sonra taşınır; K7 K-4).
+//       commit edilmemiş dosyayı korur (`cli/review-account.ts` commit'ten hemen önce taşır).
+//       `share.process` commit'ten sonra taşır (K7 K-4); `item.process` ve `item.cutout` doğrudan
+//       kalıcı klasöre yazar, ama medya satırları yüklemeden beri vardır. Bu işler sürerken kayıt
+//       silinirse geride satırsız dosya kalabilir; onu bu adım siler.
 //       Emniyet freni (K8 inceleme Ö-3): `media_files` boşken diskte dosya varsa veya sahipsiz dosya
 //       diskteki dosyaların %5'ini (`ORPHAN_MAX_RATIO`) aşarsa HİÇBİR dosya silinmez, sayılarla uyarı
-//       loglanır. Yanlış veritabanı / yarım geri yükleme bütün medyayı silmesin.
+//       loglanır ve sahibe işletim uyarısı gider (`orphan_brake`, A34). Yanlış veritabanı / yarım
+//       geri yükleme bütün medyayı silmesin.
 // Diskteki toplam bayt da loglanır (veritabanı sayacıyla kıyas için; panel 4.3 kota sayacını okur).
 import type { PrismaClient } from '../db.ts';
 import { DAY_MS, type Clock } from '../lib/clock.ts';
-import type { MediaArea, MediaStorage } from '../media/storage.ts';
+import { fsErrorCode, type MediaArea, type MediaStorage } from '../media/storage.ts';
+import { findAlertOwner, recordAlert } from '../ops/alerts.ts';
+import { round2 } from '../ops/measure.ts';
+import type { JobQueue } from './enqueue.ts';
 import { JOBS } from './queues.ts';
 import type { JobDefinition, JobLogger } from './registry.ts';
 
@@ -22,6 +29,7 @@ export interface ReconcileDeps {
   storage: MediaStorage;
   clock: Clock;
   log: JobLogger;
+  jobs: Pick<JobQueue, 'enqueueInTx'>;
 }
 
 const AREAS: readonly MediaArea[] = ['items', 'cutouts', 'shares', 'copies'];
@@ -34,6 +42,9 @@ const BATCH = 1000;
  * varyant dosyalarının bu oranını AŞARSA hiçbir dosya silinmez. Bu kadar çok sahipsiz dosya çöp
  * değil, büyük olasılıkla yanlış veritabanına bağlanma, yarım geri yükleme veya yanlış medya
  * klasörüdür; dosyalar elle incelenir.
+ *
+ * Oran değişirse uyarı e-postasının metni de değişmelidir: `email/templates.ts` `orphan_brake` "%5"
+ * yazar (onaylı metin: requirements "Onaylı arayüz metinleri").
  */
 export const ORPHAN_MAX_RATIO = 0.05;
 
@@ -49,6 +60,22 @@ export function orphanBrakeReason(input: {
   if (input.mediaFilesEmpty) return 'MEDIA_FILES_EMPTY';
   if (input.orphanFiles > input.diskFiles * ORPHAN_MAX_RATIO) return 'ORPHAN_RATIO';
   return null;
+}
+
+/** Frenin işletim uyarısı (19.2 "Sahipsiz dosya freni"). */
+export const ORPHAN_BRAKE_ALERT = 'orphan_brake';
+
+/**
+ * Uyarının sayısı: satırı olmayan dosyaların diskteki dosyalara oranı (%). `media_files` boşken
+ * hiçbir dosyanın satırı yoktur (24 saatten yeniler dahil), oran 100'dür.
+ */
+export function orphanPercent(input: {
+  mediaFilesEmpty: boolean;
+  diskFiles: number;
+  orphanFiles: number;
+}): number {
+  if (input.diskFiles === 0) return 0;
+  return input.mediaFilesEmpty ? 100 : round2((input.orphanFiles / input.diskFiles) * 100);
 }
 
 export interface ReconcileResult {
@@ -130,7 +157,7 @@ export async function runMediaReconcile(deps: ReconcileDeps): Promise<ReconcileR
     after = rows.at(-1)!.storage_key;
   }
 
-  // (3) Sahipsiz dosyalar: önce bulunur, emniyet freni denetlenir, sonra silinir.
+  // (3) Sahipsiz dosyalar: bulunur, emniyet freni denetlenir, uyarı durumu yazılır, sonra silinir.
   const cutoff = new Date(now.getTime() - ORPHAN_MIN_AGE_MS);
   const candidates = [...onDisk.entries()].filter(([, v]) => v.newest < cutoff).map(([key]) => key);
   const orphans: string[] = [];
@@ -150,8 +177,8 @@ export async function runMediaReconcile(deps: ReconcileDeps): Promise<ReconcileR
   const [rows] = await deps.prisma.$queryRaw<{ empty: boolean }[]>`
     SELECT NOT EXISTS (SELECT 1 FROM media_files) AS empty`;
   const mediaFilesEmpty = rows?.empty === true;
-  const brake = orphanBrakeReason({ mediaFilesEmpty, diskFiles, orphanFiles: orphanFilesFound });
-  let orphanFilesRemoved = 0;
+  const counts = { mediaFilesEmpty, diskFiles, orphanFiles: orphanFilesFound };
+  const brake = orphanBrakeReason(counts);
   if (brake !== null) {
     deps.log.warn(
       {
@@ -163,13 +190,12 @@ export async function runMediaReconcile(deps: ReconcileDeps): Promise<ReconcileR
       },
       'Sahipsiz dosya silme durduruldu (emniyet freni); hiçbir dosya silinmedi',
     );
-  } else {
-    for (const key of orphans) {
-      for (const size of onDisk.get(key)!.sizes) {
-        await deps.storage.remove(deps.storage.variantPath(key, size as 'large' | 'small'));
-        orphanFilesRemoved++;
-      }
-    }
+  }
+  if (missingFiles > 0) {
+    deps.log.warn(
+      { job: JOBS.mediaReconcile, missingFiles },
+      'Dosyası olmayan medya satırları var',
+    );
   }
 
   const result: ReconcileResult = {
@@ -177,18 +203,56 @@ export async function runMediaReconcile(deps: ReconcileDeps): Promise<ReconcileR
     shareDriftBytes: drift.share,
     missingFiles,
     orphanFilesFound,
-    orphanFilesRemoved,
+    orphanFilesRemoved: 0,
     orphanBrake: brake,
     diskFiles,
     diskBytes,
   };
-  if (missingFiles > 0) {
-    deps.log.warn(
-      { job: JOBS.mediaReconcile, missingFiles },
-      'Dosyası olmayan medya satırları var',
+  const failures: Record<string, number> = {};
+  try {
+    // Silmeden önce (A34 K-1): uyarı durumu yazılamazsa hiçbir dosya silinmez; silme hatası da
+    // uyarının yeniden kurulmasını engellemez. Fren sürdükçe uyarı yinelenmez.
+    await recordAlert(
+      deps,
+      {
+        key: ORPHAN_BRAKE_ALERT,
+        value: orphanPercent(counts),
+        trips: brake !== null,
+        rearms: brake === null,
+        urgent: false,
+      },
+      now,
+      await findAlertOwner(deps.prisma),
     );
+    if (brake === null) {
+      for (const key of orphans) {
+        for (const size of onDisk.get(key)!.sizes) {
+          // Bir dosyanın hatası öbürlerini durdurmaz.
+          try {
+            const file = deps.storage.variantPath(key, size as 'large' | 'small');
+            if (await deps.storage.remove(file)) result.orphanFilesRemoved++;
+          } catch (err) {
+            const code = fsErrorCode(err);
+            failures[code] = (failures[code] ?? 0) + 1;
+          }
+        }
+      }
+    }
+  } finally {
+    // Sayaç (1)'de düzeltildi: iş hatayla bitse de fark loglanır (yeniden denemede 0 görünür).
+    deps.log.info({ job: JOBS.mediaReconcile, ...result }, 'Medya sayacı ve dosyalar denetlendi');
   }
-  deps.log.info({ job: JOBS.mediaReconcile, ...result }, 'Medya sayacı ve dosyalar denetlendi');
+
+  // İş hatayla biter, pg-boss bir saat sonra yeniden dener. Yol içeren özgün hata atılmaz: pg-boss
+  // hata mesajını iş satırında saklar.
+  const failed = Object.values(failures).reduce((sum, n) => sum + n, 0);
+  if (failed > 0) {
+    deps.log.error(
+      { job: JOBS.mediaReconcile, reason: 'orphan_remove_failed', codes: failures },
+      'Sahipsiz dosyalar silinemedi',
+    );
+    throw new Error(`media.reconcile: ${failed} sahipsiz dosya silinemedi`);
+  }
   return result;
 }
 

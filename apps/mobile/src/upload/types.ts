@@ -22,7 +22,10 @@ export interface QueueEntry {
   /** Aynı seçimden gelenler (bağlantısız seçimin kopya denetimi seçim başına yapılır). */
   readonly batchId: string;
   readonly fileName: string;
-  /** Uygulama klasöründeki küçültülmüş JPEG kopyası; `null` = telefonda yok. */
+  /**
+   * Uygulama klasöründeki küçültülmüş JPEG kopyası; `null` = telefonda yok. Diskten okunan kayıtta
+   * yalnız dosya adı geçerlidir, yol okurken yeniden kurulur (localFile.ts).
+   */
   readonly fileUri: string | null;
   /** Orijinal dosyanın SHA-256'sı (8.1 `sourceHash`, 8.2). */
   readonly sourceHash: string;
@@ -61,6 +64,11 @@ export interface QueueData {
   readonly batchLimitNotice: boolean;
   /** Bitti + yüklenemeyen var: şerit yükleme ekranı açılana kadar kalır. */
   readonly unseenFailures: boolean;
+  /**
+   * Yasal kabul ya da sürüm kapısı yüzünden bekliyor (api/queueGate.ts). Diske de yazılır: uygulama
+   * güncellenip açılınca gönderilmemiş satırlar "Yüklenemedi"ye düşmez, kendiliğinden sürer.
+   */
+  readonly gateHeld?: boolean;
 }
 
 export const EMPTY_QUEUE: QueueData = {
@@ -72,6 +80,16 @@ export const EMPTY_QUEUE: QueueData = {
   batchLimitNotice: false,
   unseenFailures: false,
 };
+
+/**
+ * Telefondaki kuyruk kaydının okunma durumu (iki kuyrukta ortak).
+ * - `reading`: ilk okuma henüz bitmedi.
+ * - `ready`: kayıt okundu ya da silindi; kuyruğun tamamı bellekte. Silme disk hatası aldıysa da
+ *   böyledir: diskte kalan eski kayıt artık kuyruk sayılmaz.
+ * - `unreadable`: kayıt ya da sahip etiketi okunamadı, diskte ne olduğu bilinmiyor. Yeniden okuma
+ *   sürerken de böyle kalır, yalnız başarılı okuma veya silme bitirir.
+ */
+export type QueueReadState = 'reading' | 'ready' | 'unreadable';
 
 /** Diske yazılan kayıt: sahibin kimliğiyle (mimari 8.5 "Kullanıcıya bağlılık"). */
 export interface StoredQueue {

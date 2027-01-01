@@ -19,7 +19,7 @@ import {
   SWEEP_ATTEMPT_AGE_MS,
 } from './constants.ts';
 import { installHash, requiredHeaderUuid } from './headers.ts';
-import { processingCount } from './items.ts';
+import { processingLoad } from './items.ts';
 import { failCleanupTx, type CleanupFailCause, type TransitionDeps } from './transitions.ts';
 import { consumeUploadFile, declaredLength, rejectProcessingLimit, sendItem } from './upload.ts';
 
@@ -181,7 +181,7 @@ export async function handleCutoutUpload(
 
   // 4. Sınırlar (UPLOAD_FAILURE_LIMIT bu uçta denetlenmez).
   await consumeUploadFile(ctx, userId);
-  if ((await processingCount(ctx.prisma, userId)) >= PROCESSING_MAX) {
+  if ((await processingLoad(ctx, ctx.prisma, userId)) >= PROCESSING_MAX) {
     await rejectProcessingLimit(ctx);
   }
   const length = declaredLength(request);
@@ -307,7 +307,7 @@ export async function handleCutoutUpload(
           return 'timeout';
         }
         if (b !== 'open') return b;
-        if ((await processingCount(tx, userId)) >= PROCESSING_MAX) return 'processingLimit';
+        if ((await processingLoad(ctx, tx, userId)) >= PROCESSING_MAX) return 'processingLimit';
         if (!(await ctx.capacity.current()).uploadsOpen) {
           await failCleanupTx(deps, tx, itemId, 'quota');
           return 'quota';

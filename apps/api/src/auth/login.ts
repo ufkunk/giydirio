@@ -8,7 +8,7 @@ import { ApiError, parseOrThrow, rateLimitedError } from '../errors.ts';
 import { JOBS } from '../jobs/queues.ts';
 import { withTx } from '../lib/tx.ts';
 import { LOCK_RULES, RULES } from '../rate-limit/rules.ts';
-import { pairKey } from './keys.ts';
+import { EQUAL_WORK_PAD, pairKey } from './keys.ts';
 import {
   activeBlockSeconds,
   clearCounter,
@@ -136,14 +136,17 @@ export async function checkCredentials(
     // Doğrulanmamış hesaba doğru şifre de hatalı sayılır (1.11 K-2): yer geri verilmez.
     await idSlot.confirmFailure();
     await ipSlot.confirmFailure();
-    if (user) {
-      const total = await ctx.limiter.hit(RULES.loginFailAccount, user.id);
-      // 50 hatalı/saat: kilit yok, doğrulanmış hesabın sahibine bilgi (günde 1).
-      if (total.count === RULES.loginFailAccount.limit && user.verified) {
-        const alert = await ctx.limiter.hit(RULES.loginAlertAccountDay, user.id);
-        if (alert.allowed) {
-          ctx.jobs.enqueue(JOBS.emailAlert, { userId: user.id, kind: 'LOGIN_FAILURES' });
-        }
+    // Eşit iş (1.11, A16): hesap yoksa (veya bilgi e-postası gitmeyecekse) aynı sayaç yazısı dolgu
+    // anahtarına yapılır; eksik commit hesabın varlığını süreden sızdırırdı. Bu satırlar gerçek hesap
+    // değildir.
+    const pad = `${EQUAL_WORK_PAD}${identifier}`;
+    const total = await ctx.limiter.hit(RULES.loginFailAccount, user?.id ?? pad);
+    // 50 hatalı/saat: kilit yok, doğrulanmış hesabın sahibine bilgi (günde 1).
+    if (total.count === RULES.loginFailAccount.limit) {
+      const ownerId = user?.verified ? user.id : null;
+      const alert = await ctx.limiter.hit(RULES.loginAlertAccountDay, ownerId ?? pad);
+      if (ownerId !== null && alert.allowed) {
+        ctx.jobs.enqueue(JOBS.emailAlert, { userId: ownerId, kind: 'LOGIN_FAILURES' });
       }
     }
     throw new ApiError('INVALID_CREDENTIALS');

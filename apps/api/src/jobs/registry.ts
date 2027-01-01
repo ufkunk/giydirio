@@ -11,6 +11,9 @@ export interface JobLogger {
   error(obj: object, msg: string): void;
 }
 
+/** Kayıt başına yalıtılan döngüde yakalanan hatayı alır (kimlik verilmez). */
+export type OnRecordError = (err: unknown) => void;
+
 export interface JobDefinition<T extends object = object> {
   name: JobName;
   queue: Omit<Queue, 'name'>;

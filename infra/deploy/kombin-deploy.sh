@@ -267,9 +267,12 @@ env_get() {
   printf '%s\n' "$v"
 }
 
+# Tek seferlik `kdc run` konteynerleri (sunucu komutları) aynı servis etiketini taşır ve daha yenidir;
+# oneoff=False olmazsa sağlık denetimi onlara bakıp sağlıklı yayını geri alabilirdi.
 container_of() {
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
-    --filter "label=com.docker.compose.service=$1" 2> /dev/null | awk 'NR == 1' || true
+    --filter "label=com.docker.compose.service=$1" \
+    --filter "label=com.docker.compose.oneoff=False" 2> /dev/null | awk 'NR == 1' || true
 }
 
 service_running() {

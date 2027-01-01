@@ -102,6 +102,11 @@ export async function prepareSharePhoto(asset: PickedAsset): Promise<PreparedSha
   }
 }
 
+/** Paylaşım kopyasının dosya adından bugünkü yolu. */
+export function locateShareFile(fileName: string): string {
+  return new File(shareDirectory(), fileName).uri;
+}
+
 export function deleteShareFile(uri: string | null): void {
   if (uri === null) return;
   try {

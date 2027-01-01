@@ -12,6 +12,7 @@ import { useCallback } from 'react';
 import { useMe } from '../api/me.ts';
 import { ApiError } from '../api/errors.ts';
 import { retryAfterOf } from '../auth/submitErrors.ts';
+import { patchQueriesData } from '../query/patchCache.ts';
 import { registerUserDataCleaner } from '../session/userData.ts';
 import { SOCIAL_KEYS, fetchBadges } from './api.ts';
 
@@ -109,7 +110,7 @@ type BadgeChange = Partial<Record<'pendingFriendRequests' | 'unreadNotifications
  */
 export function adjustBadges(client: QueryClient, change: BadgeChange): Required<BadgeChange> {
   const applied = { pendingFriendRequests: 0, unreadNotifications: 0 };
-  client.setQueriesData<BadgesResponse>({ queryKey: SOCIAL_KEYS.badgesRoot }, (old) => {
+  patchQueriesData<BadgesResponse>(client, { queryKey: SOCIAL_KEYS.badgesRoot }, (old) => {
     if (!old) return old;
     const pendingFriendRequests = Math.max(
       0,

@@ -54,10 +54,18 @@ try {
       cleanupHourlyJob({ prisma, clock: systemClock, log, media: { limiter, storage, jobs } }),
       ...emailJobs({ prisma, clock: systemClock, log, sender, config }),
       // sharp işleri: üç kuyruk tek okuyucu-yazıcı kilidini paylaşır (toplam 2, özel mod 1).
-      ...mediaJobs({ prisma, clock: systemClock, limiter, storage, gate: new SharpGate(), log }),
-      mediaPurgeJob({ prisma, storage, log }),
+      ...mediaJobs({
+        prisma,
+        clock: systemClock,
+        limiter,
+        storage,
+        gate: new SharpGate(),
+        jobs,
+        log,
+      }),
+      mediaPurgeJob({ prisma, storage, clock: systemClock, log }),
       cleanupDailyJob({ prisma, clock: systemClock, log, keys: config }),
-      mediaReconcileJob({ prisma, storage, clock: systemClock, log }),
+      mediaReconcileJob({ prisma, storage, clock: systemClock, log, jobs }),
       moderationAlertsJob({ prisma, clock: systemClock, log, jobs }),
       opsMeasureJob({
         prisma,

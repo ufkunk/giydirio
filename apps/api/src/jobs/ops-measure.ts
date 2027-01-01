@@ -13,6 +13,7 @@ import type { Config } from '../config.ts';
 import type { PrismaClient } from '../db.ts';
 import { dailyUsage } from '../email/quota.ts';
 import { utcDay, type Clock } from '../lib/clock.ts';
+import { findAlertOwner, recordAlert } from '../ops/alerts.ts';
 import {
   capacityLimits,
   diskUsedPercent,
@@ -120,10 +121,7 @@ export async function measure(deps: OpsMeasureDeps): Promise<Measurement> {
   };
 }
 
-/**
- * Bir eşiği değerlendirir; yeni olay oluştuysa olay kimliğini döner. Sahip varsa e-posta işi aynı
- * transaction'da eklenir; ekleme hata verirse transaction (olay ve durum) geri alınır.
- */
+/** Bir eşiği değerlendirir; yeni olay oluştuysa olay kimliğini döner (`recordAlert`). */
 async function evaluate(
   deps: OpsMeasureDeps,
   def: AlertDef,
@@ -134,57 +132,25 @@ async function evaluate(
   const value = def.value(m);
   if (value === null) return null;
   const trips = def.trips ? def.trips(m) : value >= def.threshold;
-  // Ölçüm sütunu decimal(6,2): sayı aralığın dışına taşmasın.
-  const stored = Math.min(value, 9999.99);
-  return deps.prisma.$transaction(async (tx) => {
-    await tx.$executeRaw`
-      INSERT INTO ops_alert_states (alert_key, is_active, updated_at)
-      VALUES (${def.key}, false, ${now}) ON CONFLICT (alert_key) DO NOTHING`;
-    const [state] = await tx.$queryRaw<{ is_active: boolean }[]>`
-      SELECT is_active FROM ops_alert_states WHERE alert_key = ${def.key} FOR UPDATE`;
-    const active = state?.is_active === true;
-    let eventId: string | null = null;
-    let nextActive = active;
-    if (!active && trips) {
-      nextActive = true;
-      const [event] = await tx.$queryRaw<{ id: string }[]>`
-        INSERT INTO ops_alert_events (alert_key, value, created_at, owner_email_sent_at)
-        VALUES (${def.key}, ${stored}, ${now}, ${ownerId ? now : null}::timestamptz)
-        RETURNING id`;
-      eventId = event!.id;
-      if (ownerId) {
-        await deps.jobs.enqueueInTx(tx, JOBS.emailAlert, {
-          userId: ownerId,
-          kind: 'OPS_ALERT',
-          alertKey: def.key,
-          value,
-          urgent: def.urgent,
-        });
-      }
-    } else if (active && value < def.rearmBelow) {
-      nextActive = false;
-    }
-    await tx.$executeRaw`
-      UPDATE ops_alert_states
-         SET is_active = ${nextActive}, last_value = ${stored}, updated_at = ${now},
-             last_triggered_at = CASE WHEN ${eventId !== null} THEN ${now}::timestamptz
-                                      ELSE last_triggered_at END
-       WHERE alert_key = ${def.key}`;
-    return eventId;
-  });
+  const rearms = value < def.rearmBelow;
+  return recordAlert(
+    deps,
+    { key: def.key, value, trips, rearms, urgent: def.urgent },
+    now,
+    ownerId,
+  );
 }
 
 export async function runOpsMeasure(deps: OpsMeasureDeps): Promise<string[]> {
   const now = deps.clock.now();
   const m = await measure(deps);
   if (m.disk === null) deps.log.warn({ job: JOBS.opsMeasure }, 'Disk doluluğu okunamadı');
-  const [owner] = await deps.prisma.$queryRaw<{ id: string }[]>`
-    SELECT id FROM users WHERE role = 'OWNER' AND suspended_at IS NULL`;
+  const ownerId = await findAlertOwner(deps.prisma);
   const triggered: string[] = [];
   for (const def of ALERTS) {
     let eventId: string | null;
     try {
-      eventId = await evaluate(deps, def, m, now, owner?.id ?? null);
+      eventId = await evaluate(deps, def, m, now, ownerId);
     } catch (err) {
       // Yalnız bu eşik geri alınır (olay yok, durum değişmedi); sonraki ölçümde yeniden denenir.
       // Yalnız hata türü (K8 küçük 2): hata nesnesi SQL parametresi taşıyabilir.

@@ -36,6 +36,7 @@ import { useLeaveAfterModeration } from '../../moderation/events.ts';
 import { BLOCK_TEXTS, REPORT_TEXTS } from '../../moderation/texts.ts';
 import { useIsOnline } from '../../network/online.ts';
 import { StateBlock } from '../../outfit/StateBlock.tsx';
+import { useNextPage } from '../../query/useNextPage.ts';
 import { useSinglePush } from '../../settings/useSinglePush.ts';
 import { uniqueItems } from '../../share/hooks.ts';
 import { SOCIAL_KEYS } from '../../social/api.ts';
@@ -83,6 +84,7 @@ export default function PersonProfileScreen() {
   // Izgara isteği diskteki eski profile göre değil, bu açılışta ağdan okunan profile göre gider
   // (ya da okuma denemesi bitene kadar bekler); önbellekteki ızgara bu arada gösterilir.
   const shares = useUserShares(id, showGrid && profile.isFetchedAfterMount);
+  const more = useNextPage(SOCIAL_KEYS.userShares(id), shares);
   const items = useMemo(() => uniqueItems(shares.data?.pages), [shares.data]);
   const nextPageError = shares.isFetchNextPageError ? shares.error : null;
   useInvalidCursorReset(nextPageError, SOCIAL_KEYS.userShares(id));
@@ -247,19 +249,15 @@ export default function PersonProfileScreen() {
         ListFooterComponent={
           showGrid ? (
             <PageFooter
-              loading={shares.isFetchingNextPage}
-              error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : nextPageError}
-              onRetry={() => void shares.fetchNextPage()}
+              loading={more.loading}
+              error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : more.error}
+              onRetry={more.retry}
               testID="person-shares-next"
             />
           ) : undefined
         }
         onEndReachedThreshold={0.5}
-        onEndReached={() => {
-          if (shares.hasNextPage && !shares.isFetchingNextPage && !shares.isFetchNextPageError) {
-            void shares.fetchNextPage();
-          }
-        }}
+        onEndReached={more.onEndReached}
         refreshControl={
           <RefreshControl
             refreshing={profile.isRefetching}

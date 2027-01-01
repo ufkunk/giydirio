@@ -713,7 +713,9 @@ const PREBUILD_SCRIPTS = { android: 'expo run:android', ios: 'expo run:ios' };
  * - `untouched`: prebuild'in izi yok, `current` aynen kalır,
  * - `restored`: tek fark prebuild'inki, özgün metin birebir döner,
  * - `merged`: başka düzenleme de var; yalnız prebuild'in komutları geri alınır,
- * - `unreadable`: JSON okunamadı (ör. yarım kalmış düzenleme), dokunulmaz.
+ * - `repaired`: şimdiki metin boş ya da geçersiz JSON (ör. prebuild yazarken kesildi), özgün metin
+ *   döner,
+ * - `unreadable`: koşudan önceki metin de geçersizdi, dokunulmaz.
  */
 export function undoPrebuildScripts(before, current) {
   if (before === current) return { status: 'untouched', text: current };
@@ -721,9 +723,13 @@ export function undoPrebuildScripts(before, current) {
   let edited;
   try {
     original = JSON.parse(before);
-    edited = JSON.parse(current);
   } catch {
     return { status: 'unreadable', text: current };
+  }
+  try {
+    edited = JSON.parse(current);
+  } catch {
+    return { status: 'repaired', text: before };
   }
   let undone = false;
   for (const [name, value] of Object.entries(PREBUILD_SCRIPTS)) {

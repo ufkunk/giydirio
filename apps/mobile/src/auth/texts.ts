@@ -21,6 +21,14 @@ export const T = {
   noAccount: 'Hesabın yok mu?',
   registerLink: 'Kayıt ol',
   sessionExpired: ERROR_CODES.UNAUTHORIZED.message,
+  /** Silinme uyarısı (h1-uyari; KOMBIN-HESAP-02, karar 76 ve 77, S-304): (a), (b), (c), (d). */
+  unsentPhotos: (days: number) =>
+    `Gönderilmemiş fotoğrafların var. ${days} gün içinde aynı hesapla giriş yapmazsan silinir.`,
+  unsentPhotosLastDay:
+    'Gönderilmemiş fotoğrafların 24 saat içinde silinecek. Şimdi aynı hesapla giriş yap.',
+  unsentShare: 'Gönderilmemiş paylaşımın 24 saat içinde silinecek. Şimdi aynı hesapla giriş yap.',
+  unsentBoth: (days: number) =>
+    `Gönderilmemiş paylaşımın 24 saat, fotoğrafların ${days} gün içinde silinecek. Aynı hesapla giriş yap.`,
   passwordChanged: 'Şifren değişti. Yeni şifrenle giriş yap.',
   invalidCredentials: ERROR_CODES.INVALID_CREDENTIALS.message,
   loginLocked: ERROR_CODES.LOGIN_LOCKED.message,

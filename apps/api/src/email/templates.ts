@@ -7,7 +7,7 @@ import type { OutgoingEmail } from './sender.ts';
 export const VERIFY_NOT_YOU_TEXT =
   "Bu hesabı sen açmadıysan kodu girme; 'Şifremi unuttum' ile şifreni sıfırla.";
 
-export function codeEmail(job: EmailCodeJob): OutgoingEmail {
+export function codeEmail(job: Omit<EmailCodeJob, 'codeExpiresAt'>): OutgoingEmail {
   if (job.purpose === 'EMAIL_VERIFY') {
     return {
       to: job.to,
@@ -77,6 +77,8 @@ export const OPS_ALERT_TEXTS: Readonly<Record<string, string>> = {
   email_50: 'Günlük e-posta sınırının yarısı kullanıldı.',
   register_strict: 'Kayıt sıkı modu başladı (son saatte çok sayıda kayıt).',
   code_cap_streak: 'Bir e-posta adresi 3 gün üst üste günlük kod sınırına ulaştı.',
+  orphan_brake:
+    "Haftalık medya denetimi, medya dosyalarının %5'inden fazlasının veritabanında kaydı olmadığını buldu ve güvenlik için hiçbir dosyayı silmedi. Sunucu işçisi (worker) doğru veritabanına ve medya klasörüne bağlı mı, son geri yükleme tamamlandı mı, denetle. Ölçülen değer, kaydı olmayan dosyaların yüzdesidir.",
 };
 
 export function opsAlertEmail(to: string, alertKey: string, value: number | null): OutgoingEmail {

@@ -1,7 +1,7 @@
 // Kendi gardırop görselleri (sözleşme 9.1, mimari 6.5): `expo-image`, jeton başlıklı istek,
 // `cachePolicy="disk"` (bağlantısız çalışma, mimari 8.5). Önbellek anahtarı sahibin kimliğini
 // içerir: aynı cihazda başka bir hesabın önbelleğe düşmüş görseli asla eşleşmez. Çıkışta ve
-// kullanıcı değişiminde disk ve bellek önbelleği silinir (registerUserDataCleaner).
+// kullanıcı değişiminde disk ve bellek önbelleği silinir (imageCache.ts).
 // Arkadaşların görselleri (M5) `cachePolicy="memory"` ile ayrı bileşende gösterilir.
 import type { MediaRef, MediaSize } from '@kombin/contract';
 import { API_PREFIX } from '@kombin/contract';
@@ -10,18 +10,10 @@ import { StyleSheet, View, type ImageStyle, type StyleProp, type ViewStyle } fro
 import { API_URL } from '../config.ts';
 import { queryPersister } from '../query/queryClient.ts';
 import { useSession } from '../session/session.ts';
-import { registerUserDataCleaner } from '../session/userData.ts';
 import { useTheme } from '../theme/theme.ts';
 
 /** Kesik görüntünün sabit açık nötr zemini (README 6.7, temadan bağımsız). */
 export const CUTOUT_BACKGROUND = '#EFEBE5';
-
-registerUserDataCleaner(async () => {
-  await Promise.all([
-    Image.clearDiskCache().catch(() => false),
-    Image.clearMemoryCache().catch(() => false),
-  ]);
-});
 
 export function mediaUrl(mediaId: string, size: MediaSize): string {
   return `${API_URL}${API_PREFIX}/media/${mediaId}/${size}`;

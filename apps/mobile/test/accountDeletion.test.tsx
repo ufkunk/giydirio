@@ -178,7 +178,7 @@ describe('Ö-1: 6.7 yanıtı gelmezse / kesilirse', () => {
     await fireEvent.press(screen.getByTestId('delete-submit'));
     await waitFor(() => expect(screen.getByTestId('notice-expired')).toBeTruthy());
     expect(screen.queryByText(DELETED)).toBeNull();
-    // 401'de önbellek sahibi silinmez (userData.ts); sonraki girişte karşılaştırılır.
+    // 401'de kuyrukların sahibi silinmez (userData.ts); sonraki girişte karşılaştırılır.
     expect(secureStoreMap().get(SECURE_KEYS.cacheOwner)).toBe(USER_ID);
     expect(isDeletionPausingQueues()).toBe(false);
   });
@@ -228,7 +228,8 @@ describe('K-7: silme başarısında kuyruklar ve medya önbelleği boşalır', (
       await shareQueue.submit({
         id: 'eeeeeeee-0000-4000-8000-000000000001',
         wearLogId: 'dddddddd-0000-4000-8000-000000000001',
-        wearLogCreatedAt: '2026-12-12T08:00:00.000Z',
+        // 24 saatlik pencere açık olmalı: süresi dolan paylaşım uyarıda sayılmaz (A23).
+        wearLogCreatedAt: new Date().toISOString(),
         conditions: {} as never,
         activity: 'WORK_SCHOOL',
         caption: '',
@@ -269,6 +270,53 @@ describe('K-7: silme başarısında kuyruklar ve medya önbelleği boşalır', (
     // Kuyruklar silme sırasında ağa çıkmadı.
     expect(requestsTo(server, '/wardrobe/items')).toHaveLength(0);
     expect(requestsTo(server, '/shares')).toHaveLength(0);
+  });
+
+  it('A23: fotoğrafı telefonda kalmamış yükleme Y-07 ve Y-08 uyarısında sayılmaz', async () => {
+    const LOST_URI = 'file:///doc/kombin-uploads/aaaaaaaa-0000-4000-8000-000000000002.jpg';
+    const ONE_PHOTO = 'Yüklenmeyi bekleyen 1 fotoğrafın var. Çıkış yaparsan yüklenmeden silinir.';
+    startOutfitServer();
+    seedSession();
+    await renderApp('/ayarlar');
+    await waitFor(() => expect(screen.getByTestId('settings-delete-account')).toBeTruthy());
+    await setOnline(false);
+    fileSet().add(UPLOAD_URI);
+    fileSet().add(LOST_URI);
+    await act(async () => {
+      uploadQueue.enqueue(
+        [UPLOAD_URI, LOST_URI].map((fileUri, i) => ({
+          id: `aaaaaaaa-0000-4000-8000-00000000000${i + 1}`,
+          fileName: `${i + 1}.jpg`,
+          fileUri,
+          sourceHash: String(i + 1).repeat(64),
+        })),
+        { duplicateChecked: true },
+      );
+    });
+    fileSet().delete(LOST_URI);
+    expect(uploadQueue.getSnapshot().entries).toHaveLength(2);
+
+    // Biri telefonda: iki yerde de yalnız o sayılır.
+    await fireEvent.press(screen.getByTestId('settings-sign-out'));
+    await waitFor(() => expect(screen.getByText(ONE_PHOTO)).toBeTruthy());
+    await fireEvent.press(screen.getByRole('button', { name: 'Vazgeç' }));
+    await waitFor(() => expect(screen.queryByTestId('sign-out-dialog')).toBeNull());
+    await fireEvent.press(screen.getByTestId('settings-delete-account'));
+    await waitFor(() => expect(screen.getByTestId('screen-delete-account')).toBeTruthy());
+    expect(screen.getByText(ONE_PHOTO)).toBeTruthy();
+    await fireEvent.press(screen.getByRole('button', { name: 'Geri' }));
+    await waitFor(() => expect(screen.queryByTestId('screen-delete-account')).toBeNull());
+
+    // Hiçbiri telefonda değil: uyarı yok.
+    fileSet().delete(UPLOAD_URI);
+    await fireEvent.press(screen.getByTestId('settings-sign-out'));
+    await waitFor(() => expect(screen.getByTestId('sign-out-dialog')).toBeTruthy());
+    expect(screen.queryByText(/Yüklenmeyi bekleyen/)).toBeNull();
+    await fireEvent.press(screen.getByRole('button', { name: 'Vazgeç' }));
+    await waitFor(() => expect(screen.queryByTestId('sign-out-dialog')).toBeNull());
+    await fireEvent.press(screen.getByTestId('settings-delete-account'));
+    await waitFor(() => expect(screen.getByTestId('screen-delete-account')).toBeTruthy());
+    expect(screen.queryByTestId('delete-pending-warning')).toBeNull();
   });
 
   it('5.8 (S-06 askı): 204 → kuyruk temizleyicileri ve medya önbelleği çalışır', async () => {

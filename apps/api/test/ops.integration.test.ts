@@ -4,9 +4,14 @@
 import { opsStatusResponseSchema } from '@kombin/contract';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { PrismaClient } from '../src/db.ts';
-import { MemoryJobQueue } from '../src/jobs/enqueue.ts';
+import { LOW_PRIORITY_STOP, dailyUsage } from '../src/email/quota.ts';
+import { MemoryEmailSender } from '../src/email/sender.ts';
+import { opsAlertEmail } from '../src/email/templates.ts';
+import { EMAIL_QUEUE_OPTIONS, emailJobs } from '../src/jobs/email.ts';
+import { MemoryJobQueue, createBossQueue } from '../src/jobs/enqueue.ts';
 import { runOpsMeasure } from '../src/jobs/ops-measure.ts';
-import { JOBS } from '../src/jobs/queues.ts';
+import { JOBS, createBoss } from '../src/jobs/queues.ts';
+import { ensureQueue } from '../src/jobs/registry.ts';
 import { capacityFrom } from '../src/ops/measure.ts';
 import { panelKeyMatches } from '../src/routes/ops.ts';
 import { buildAuthApp, nextIp, registerAndVerify, type AuthHarness } from './auth-helpers.ts';
@@ -16,6 +21,7 @@ import {
   TEST_CONFIG,
   createTestPrisma,
   describeDb,
+  testDatabaseUrl,
   truncate,
 } from './helpers.ts';
 import { silentLog } from './wardrobe-helpers.ts';
@@ -213,6 +219,65 @@ describeDb('işletim (Postgres, K8)', () => {
       expect(await prisma.opsAlertEvent.count()).toBe(4);
       const day = await prisma.opsDailyMeasurement.findFirst();
       expect(Number(day?.diskUsedPercent)).toBe(91);
+    });
+
+    it('K-3: günlük e-posta kotası %80 doluyken disk_90 ve quota_100 uyarısı gerçekten gider, öbürleri gitmez', async () => {
+      const owner = await registerAndVerify(h);
+      const { email } = await prisma.user.update({
+        where: { id: owner.userId },
+        data: { role: 'OWNER' },
+      });
+      const config = { ...TEST_CONFIG, mediaQuotaBytes: 1000 };
+      const used = config.emailDailyLimit * LOW_PRIORITY_STOP;
+      await prisma.$executeRaw`
+        INSERT INTO email_daily_usage (day, total_count) VALUES (${NOW}::date, ${used}::int)`;
+      const [before] = await prisma.$queryRaw<{ total: bigint }[]>`
+        SELECT total_bytes AS total FROM media_usage WHERE id = 1`;
+      // Gerçek pg-boss: iş `ops.measure` transaction'ında yazılır, worker'ın işleyicisiyle yürütülür.
+      const boss = createBoss(testDatabaseUrl!, 'api');
+      boss.on('error', () => {});
+      await boss.start();
+      const name = JOBS.emailAlert;
+      try {
+        await ensureQueue(boss, name, { ...EMAIL_QUEUE_OPTIONS[name] });
+        await prisma.$executeRaw`DELETE FROM pgboss.job WHERE name = ${name}`;
+        await prisma.$executeRaw`UPDATE media_usage SET total_bytes = 1000 WHERE id = 1`;
+        await runOpsMeasure({
+          prisma,
+          clock: h.clock,
+          log: silentLog,
+          jobs: createBossQueue(boss, () => {}),
+          mediaDir: '.',
+          config,
+          diskPercent: async () => 91,
+        });
+        const queued = await boss.fetch<object>(name, { batchSize: 20 });
+        expect(queued.map((j) => (j.data as { alertKey: string }).alertKey).sort()).toEqual([
+          'disk_70',
+          'disk_80',
+          'disk_90',
+          'email_50',
+          'quota_100',
+          'quota_80',
+        ]);
+        const sender = new MemoryEmailSender();
+        const worker = emailJobs({ prisma, clock: h.clock, log: silentLog, sender, config }).find(
+          (j) => j.name === name,
+        )!;
+        for (const job of queued) await worker.handler(job);
+        expect(sender.sent).toHaveLength(2);
+        expect(sender.sent).toEqual(
+          expect.arrayContaining([
+            opsAlertEmail(email, 'disk_90', 91),
+            opsAlertEmail(email, 'quota_100', 100),
+          ]),
+        );
+        expect((await dailyUsage(prisma, config, NOW)).total).toBe(used + 2);
+      } finally {
+        await prisma.$executeRaw`UPDATE media_usage SET total_bytes = ${before!.total} WHERE id = 1`;
+        await prisma.$executeRaw`DELETE FROM pgboss.job WHERE name = ${name}`;
+        await boss.stop({ graceful: false });
+      }
     });
 
     it('kayıt sıkı modu ve kod tavanı dizisi durum uyarısı; disk okunamazsa ölçüm yazılmaz', async () => {

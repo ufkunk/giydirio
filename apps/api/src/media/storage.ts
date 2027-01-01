@@ -30,6 +30,18 @@ function randomName(): string {
   return randomBytes(16).toString('hex');
 }
 
+/** Dosya sistemi hatasının kodu (`EACCES` gibi); hata mesajı yol içerdiği için loglanmaz. */
+export function fsErrorCode(err: unknown): string {
+  const code = (err as { code?: unknown } | null | undefined)?.code;
+  return typeof code === 'string' ? code : 'unknown';
+}
+
+export interface ScratchSweepResult {
+  removed: number;
+  /** Hata koduna göre silinemeyen dosya (veya okunamayan klasör) sayısı. */
+  failures: Record<string, number>;
+}
+
 export class MediaStorage {
   private ready: Promise<void> | null = null;
 
@@ -86,24 +98,36 @@ export class MediaStorage {
   }
 
   /**
-   * Ara dosyayı kalıcı yerine taşır (aynı kök, aynı dosya sistemi: `rename` atomiktir). Worker,
-   * üretilen dosyaları önce `tmp/`'ye yazar ve ancak satırlar commit edildikten sonra taşır; çökmede
-   * kalan ara dosyayı saatlik süpürme siler, kalıcı klasörlerde sahipsiz dosya oluşmaz (K7 K-4).
+   * Ara dosyayı kalıcı yerine taşır (aynı kök, aynı dosya sistemi: `rename` atomiktir).
+   * `share.process` ürettiği dosyaları önce `tmp/`'ye yazar ve ancak satırlar commit edildikten sonra
+   * taşır; çökmede kalan ara dosyayı saatlik süpürme siler (K7 K-4). `cli/review-account.ts` ise
+   * transaction'ın sonunda, commit'ten hemen önce taşır. `item.process` ve `item.cutout` bu yolu
+   * kullanmaz: doğrudan kalıcı klasöre yazar.
    */
   async move(from: string, to: string): Promise<void> {
     await rename(from, to);
   }
 
-  /** Dosyayı siler; yoksa hata vermez. */
-  async remove(filePath: string): Promise<void> {
-    await rm(filePath, { force: true });
+  /** Dosyayı siler; yoksa hata vermez ve `false` döner. */
+  async remove(filePath: string): Promise<boolean> {
+    try {
+      await rm(filePath);
+      return true;
+    } catch (err) {
+      if (fsErrorCode(err) === 'ENOENT') return false;
+      throw err;
+    }
   }
 
-  /** `media_deletion_queue` satırının dosyaları (iki boyut ve varsa yüklenen dosya). */
-  async purge(storageKey: string, uploadKey: string | null): Promise<void> {
-    await this.remove(this.variantPath(storageKey, 'large'));
-    await this.remove(this.variantPath(storageKey, 'small'));
-    if (uploadKey !== null) await this.remove(this.uploadPath(uploadKey));
+  /**
+   * `media_deletion_queue` satırının dosyaları (iki boyut ve varsa yüklenen dosya). En az biri
+   * gerçekten silindiyse `true`; hiçbiri yoksa `false` (yanlış klasör belirtisi olabilir).
+   */
+  async purge(storageKey: string, uploadKey: string | null): Promise<boolean> {
+    const large = await this.remove(this.variantPath(storageKey, 'large'));
+    const small = await this.remove(this.variantPath(storageKey, 'small'));
+    const upload = uploadKey !== null && (await this.remove(this.uploadPath(uploadKey)));
+    return large || small || upload;
   }
 
   /**
@@ -143,15 +167,22 @@ export class MediaStorage {
   /**
    * `uploads/` ve `tmp/` altında `olderThan`'dan eski dosyaları siler (19.2 `cleanup.hourly` (3)).
    * `keep` içindeki yükleme anahtarları (hâlâ bir medya satırına bağlı) silinmez.
+   * Bir dosyanın hatası öbürlerini durdurmaz, sayılır; arada silinmiş dosya (`ENOENT`) hata değildir.
    */
-  async sweepScratch(olderThan: Date, keep: ReadonlySet<string>): Promise<number> {
+  async sweepScratch(olderThan: Date, keep: ReadonlySet<string>): Promise<ScratchSweepResult> {
     let removed = 0;
+    const failures: Record<string, number> = {};
+    const countFailure = (err: unknown) => {
+      const code = fsErrorCode(err);
+      if (code !== 'ENOENT') failures[code] = (failures[code] ?? 0) + 1;
+    };
     for (const area of ['uploads', 'tmp'] as const) {
       const dir = path.join(this.root, area);
       let names: string[];
       try {
         names = await readdir(dir);
-      } catch {
+      } catch (err) {
+        countFailure(err);
         continue;
       }
       for (const name of names) {
@@ -160,14 +191,14 @@ export class MediaStorage {
         try {
           const info = await stat(full);
           if (info.isFile() && info.mtime < olderThan) {
-            await rm(full, { force: true });
+            await this.remove(full);
             removed++;
           }
-        } catch {
-          // Arada silinmiş olabilir.
+        } catch (err) {
+          countFailure(err);
         }
       }
     }
-    return removed;
+    return { removed, failures };
   }
 }

@@ -90,47 +90,44 @@ describe('kullanıcıya bağlı önbellek', () => {
     expect(getSessionState()).toEqual({ status: 'signedIn', token: TOKEN_A });
   });
 
-  it('401 önbelleği ve etiketi silmez, yalnız jetonu siler', async () => {
-    const client = createQueryClientForTest();
-    await seedCachedUser(client, USER_A, TOKEN_A);
-    await expire401();
-    expect(getSessionState().status).toBe('expired');
-    expect(secureStoreMap().has(SECURE_KEYS.sessionToken)).toBe(false);
-    expect(await readCacheOwner()).toBe(USER_A);
-    expect(client.getQueryData(['wardrobe'])).toEqual(['parça-1']);
-    expect(await AsyncStorage.getItem(QUERY_CACHE_STORAGE_KEY)).not.toBeNull();
-  });
-
-  it('401 sonrası AYNI kullanıcı girerse önbellek korunur', async () => {
+  // `401`'in uygulamanın kendi istemcisi ve kuyruklarıyla denendiği yer: sessionEnd.test.ts.
+  it('AYNI kullanıcı yeniden girerse gönderilmemiş işler kalır, önbellek yine silinir', async () => {
     const client = createQueryClientForTest();
     const cleaner = jest.fn();
-    registerUserDataCleaner(cleaner);
+    const keepUnsent = jest.fn();
+    const unregister = registerUserDataCleaner(cleaner, keepUnsent);
     await seedCachedUser(client, USER_A, TOKEN_A);
     cleaner.mockClear();
+    keepUnsent.mockClear();
     await expire401();
 
     const result = await completeSignIn(client, { token: TOKEN_A, me: makeMe(USER_A) });
-    expect(result.previousDataCleared).toBe(false);
-    expect(client.getQueryData(['wardrobe'])).toEqual(['parça-1']);
-    expect(await AsyncStorage.getItem(QUERY_CACHE_STORAGE_KEY)).not.toBeNull();
+    unregister();
+    expect(result.unsentCleared).toBe(false);
+    expect(client.getQueryData(['wardrobe'])).toBeUndefined();
+    expect(await AsyncStorage.getItem(QUERY_CACHE_STORAGE_KEY)).toBeNull();
     expect(cleaner).not.toHaveBeenCalled();
+    expect(keepUnsent).toHaveBeenCalled();
   });
 
   it('401 sonrası FARKLI kullanıcı girerse önceki veri yeni veri yazılmadan önce silinir', async () => {
     const client = createQueryClientForTest();
     const order: string[] = [];
-    const unregister = registerUserDataCleaner(() => {
-      // Temizleyici çalışırken yeni kullanıcının jetonu ve Me'si henüz yazılmamış olmalı.
-      order.push(`cleaner:${getSessionState().token === TOKEN_B ? 'yeni-jeton' : 'eski'}`);
-      order.push(`me:${client.getQueryData<Me>(ME_QUERY_KEY)?.id ?? 'yok'}`);
-    });
+    const unregister = registerUserDataCleaner(
+      () => {
+        // Temizleyici çalışırken yeni kullanıcının jetonu ve Me'si henüz yazılmamış olmalı.
+        order.push(`cleaner:${getSessionState().token === TOKEN_B ? 'yeni-jeton' : 'eski'}`);
+        order.push(`me:${client.getQueryData<Me>(ME_QUERY_KEY)?.id ?? 'yok'}`);
+      },
+      () => undefined,
+    );
     await seedCachedUser(client, USER_A, TOKEN_A);
     order.length = 0;
     await expire401();
 
     const result = await completeSignIn(client, { token: TOKEN_B, me: makeMe(USER_B) });
     unregister();
-    expect(result.previousDataCleared).toBe(true);
+    expect(result.unsentCleared).toBe(true);
     expect(order).toEqual(['cleaner:eski', 'me:yok']);
     expect(client.getQueryData(['wardrobe'])).toBeUndefined();
     expect(client.getQueryData<Me>(ME_QUERY_KEY)?.id).toBe(USER_B);
@@ -142,7 +139,7 @@ describe('kullanıcıya bağlı önbellek', () => {
     const client = createQueryClientForTest();
     client.setQueryData(['wardrobe'], ['sahipsiz']);
     const result = await completeSignIn(client, { token: TOKEN_A, me: makeMe(USER_A) });
-    expect(result.previousDataCleared).toBe(true);
+    expect(result.unsentCleared).toBe(true);
     expect(client.getQueryData(['wardrobe'])).toBeUndefined();
   });
 

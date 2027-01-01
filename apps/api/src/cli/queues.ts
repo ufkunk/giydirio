@@ -16,7 +16,7 @@
 //      10 sn sonra kapatır, çalışan api görünmez olur. Öldürülen süreç kaydını kapatamaz; o kayıt en
 //      geç 3 sinyal süresi (~90 sn) sonra engellemez. Çalışan api yeni iş ekleyebilir, worker iş
 //      alabilir; denetimle silme arasında iş eklenmesin. Komut bu yüzden
-//      `docker compose run --rm --no-deps kombin-api ...` ile koşulur (exec değil); kendi pg-boss
+//      `docker compose run --rm --no-deps -T kombin-api ...` ile koşulur (exec değil); kendi pg-boss
 //      örneği kayıt yazmaz (`registerInstance: false`).
 //   3. Kuyrukta `created`, `retry` veya `active` durumunda iş yoktur. Tamamlanmış/başarısız iş
 //      geçmişi silinir (pg-boss davranışı).

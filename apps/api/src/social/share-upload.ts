@@ -22,12 +22,15 @@ import { sniffImageType } from '../media/formats.ts';
 import { RULES } from '../rate-limit/rules.ts';
 import { MULTIPART_TEXT_MAX, PROCESSING_MAX, UPLOAD_BODY_MAX } from '../wardrobe/constants.ts';
 import { idempotencyKey } from '../wardrobe/headers.ts';
-import { processingCount } from '../wardrobe/items.ts';
+import { processingLoad } from '../wardrobe/items.ts';
 import {
   consumeUploadFile,
   declaredLength,
+  rejectFailureLimit,
   rejectProcessingLimit,
+  uploadLimitHit,
   uploadsPausedError,
+  type UploadLimitHit,
 } from '../wardrobe/upload.ts';
 import { loadShare } from './shares.ts';
 
@@ -38,8 +41,8 @@ type TxOutcome =
   | { kind: 'created'; shareId: string }
   | { kind: 'existing'; shareId: string }
   | { kind: 'alreadyShared' }
-  | { kind: 'processing' }
-  | { kind: 'gone' };
+  | { kind: 'gone' }
+  | UploadLimitHit;
 
 interface WearLogRow {
   id: string;
@@ -142,11 +145,8 @@ export async function handleShareUpload(
   await consumeUploadFile(ctx, userId);
   await ctx.limiter.consume(RULES.shareCreateHour, userId);
   const failures = await ctx.limiter.peek(RULES.uploadFailedDay, userId);
-  if (!failures.allowed) {
-    await ctx.limiter.recordRejection(RULES.uploadFailedDay.name);
-    throw rateLimitedError(failures.retryAfterSeconds, 'UPLOAD_FAILURE_LIMIT');
-  }
-  if ((await processingCount(ctx.prisma, userId)) >= PROCESSING_MAX) {
+  if (!failures.allowed) await rejectFailureLimit(ctx, failures.retryAfterSeconds);
+  if ((await processingLoad(ctx, ctx.prisma, userId)) >= PROCESSING_MAX) {
     await rejectProcessingLimit(ctx);
   }
   const length = declaredLength(request);
@@ -210,15 +210,19 @@ export async function handleShareUpload(
         await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
         const again = await findActiveByKey(tx, userId, key);
         if (again) return { kind: 'existing', shareId: again };
-        await tx.$executeRaw`
-          DELETE FROM shares
-           WHERE author_id = ${userId}::uuid AND status = 'FAILED'
-             AND (client_request_id = ${key}::uuid OR wear_log_id = ${fields.wearLogId}::uuid)`;
         const [active] = await tx.$queryRaw<{ id: string }[]>`
           SELECT id FROM shares WHERE wear_log_id = ${fields.wearLogId}::uuid AND status <> 'FAILED'`;
         if (active) return { kind: 'alreadyShared' };
-        if ((await processingCount(tx, userId)) >= PROCESSING_MAX) return { kind: 'processing' };
-        // Kilit sırası `wardrobe_items` → `wear_logs` (8.8 ile aynı yön); silinen parça çıkarılır.
+        const limited = await uploadLimitHit(ctx, tx, userId);
+        if (limited) return limited;
+        // Kilit sırası `shares` → `wardrobe_items` → `wear_logs` (8.8 ile aynı yön). `FAILED` satırlar
+        // burada yalnız kilitlenir, son denetimden sonra silinir: reddedilen istekte kalırlar (1.10).
+        const failed = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM shares
+           WHERE author_id = ${userId}::uuid AND status = 'FAILED'
+             AND (client_request_id = ${key}::uuid OR wear_log_id = ${fields.wearLogId}::uuid)
+           ORDER BY id FOR UPDATE`;
+        // Bu arada silinen parça çıkarılır.
         const locked =
           itemIds.length === 0
             ? []
@@ -242,6 +246,7 @@ export async function handleShareUpload(
             FROM wear_logs WHERE id = ${fields.wearLogId}::uuid AND user_id = ${userId}::uuid
            FOR KEY SHARE`;
         if (!log) return { kind: 'gone' };
+        await tx.$executeRaw`DELETE FROM shares WHERE id = ANY(${failed.map((f) => f.id)}::uuid[])`;
         const [share] = await tx.$queryRaw<{ id: string }[]>`
           INSERT INTO shares (author_id, client_request_id, wear_log_id, caption, activity, temp_max_c,
                               precipitation, manual_season, status, visibility, created_at, updated_at)
@@ -278,6 +283,8 @@ export async function handleShareUpload(
         throw new ApiError('ALREADY_SHARED');
       case 'processing':
         return await rejectProcessingLimit(ctx);
+      case 'failures':
+        return await rejectFailureLimit(ctx, result.retryAfterSeconds);
       case 'gone':
         throw new ApiError('NOT_FOUND');
       case 'created':

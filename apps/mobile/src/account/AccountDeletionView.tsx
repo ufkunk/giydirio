@@ -8,8 +8,8 @@
 //   LOGIN_LOCKED` / `RATE_LIMITED` giriş ekranıyla ortak kilit (loginLocks; sözleşme 1.9 ortak sayaç).
 //   Askıdaki hesapta 1 yıl e-posta engeli uyarısı.
 // Ortak: geri alınamaz kutusu, SİLİNECEKLER listesi, dört istisna cümlesi; bekleyen yükleme/paylaşım
-// varsa onay kutusunun üstünde Y-07 uyarı cümlesi. Eksikken düğme pasif + nedeni. Siliniyor:
-// form kilitli, geri yok sayılır (`onBusyChange`). Bağlantı yok: kutu + "Tekrar dene", hiçbir şey
+// varsa onay kutusunun üstünde uyarı: `session` kipinde Y-07 cümlesi, `identifier` kipinde karar 78
+// metni (kuyruk başka hesabın olabilir). Eksikken düğme pasif + nedeni. Siliniyor: form kilitli, geri yok sayılır (`onBusyChange`). Bağlantı yok: kutu + "Tekrar dene", hiçbir şey
 // silinmez. Başarı (`204`): bütün yerel veri silinir, H-01 başarı kutusuyla açılır (deletion.ts).
 // Şifre yalnız bu bileşenin durumundadır; hiçbir depoya, log'a, gezinme parametresine yazılmaz.
 import { identifierSchema, passwordSchema } from '@kombin/contract';
@@ -33,6 +33,7 @@ import { Icon } from '../components/Icon.tsx';
 import { MessageBox } from '../components/MessageBox.tsx';
 import { TextField } from '../components/TextField.tsx';
 import { TopBar } from '../components/TopBar.tsx';
+import { readQueueOwner } from '../session/userData.ts';
 import { deleteAccountWithPassword, deleteMyAccount } from '../settings/api.ts';
 import { SETTINGS_TEXTS as T } from '../settings/texts.ts';
 import { useTheme } from '../theme/theme.ts';
@@ -108,7 +109,9 @@ export function AccountDeletionView({
     : null;
 
   const complete = password !== '' && confirmed && (!withIdentifier || identifier.trim() !== '');
-  const warning = T.pendingWarning(pending.uploads, pending.shares);
+  const sessionWarning = T.pendingWarning(pending.uploads, pending.shares);
+  const warning =
+    withIdentifier && sessionWarning !== null ? T.deletePendingSignedOut : sessionWarning;
 
   const submit = useCallback(async () => {
     if (busyRef.current || !complete || locked) return;
@@ -132,13 +135,14 @@ export function AccountDeletionView({
     setBusy(true);
     let failure: unknown;
     if (withIdentifier) {
+      const owner = readQueueOwner();
       try {
         await deleteAccountWithPassword(id, pw);
       } catch (error) {
         failure = error;
       }
       if (failure === undefined) {
-        await finishAccountDeletion(client);
+        await finishAccountDeletion(client, null, owner);
         return;
       }
     } else {

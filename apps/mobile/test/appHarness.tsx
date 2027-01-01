@@ -67,8 +67,10 @@ import { resetAuthMemoryForTests } from '../src/auth/authMemory';
 import { resetLoginLocksForTests } from '../src/auth/loginLocks';
 import { resetPendingVerificationForTests } from '../src/auth/pendingVerification';
 import { appQueryClient, queryPersister } from '../src/query/queryClient';
+import { INSTALL_MARKER_NAME, resetInstallMarkerForTests } from '../src/session/installMarker';
 import { SECURE_KEYS } from '../src/session/secureStorage';
 import { resetSessionForTests } from '../src/session/session';
+import { runSessionTask } from '../src/session/sessionEnd';
 import { resetSuspensionForTests } from '../src/session/suspension';
 import { resetLaunchForTests } from '../src/navigation/launch';
 import { fileSet, secureStoreMap } from './helpers';
@@ -188,7 +190,11 @@ export function seedSession(token = TOKEN, owner: string | null = USER_ID): void
   if (owner) secureStoreMap().set(SECURE_KEYS.cacheOwner, owner);
 }
 
+export const INSTALL_MARKER_URI = `file:///doc/${INSTALL_MARKER_NAME}`;
+
 export async function resetApp(): Promise<void> {
+  // Önceki testin süren oturum temizliği bitsin.
+  await runSessionTask(() => Promise.resolve());
   resetUpdateGateForTests();
   resetSessionForTests();
   resetSuspensionForTests();
@@ -217,6 +223,9 @@ export async function resetApp(): Promise<void> {
   fileSet().clear();
   secureStoreMap().clear();
   await AsyncStorage.clear();
+  // Uygulama daha önce açılmış sayılır; yoksa açılış güvenli depoyu boşaltır (S-301).
+  resetInstallMarkerForTests();
+  fileSet().add(INSTALL_MARKER_URI);
   onlineManager.setOnline(true);
   jest.mocked(Network.getNetworkStateAsync).mockResolvedValue({
     isConnected: true,

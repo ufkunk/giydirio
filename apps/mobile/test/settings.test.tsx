@@ -534,9 +534,18 @@ describe('Y-07 Çıkış onayı', () => {
       'Yüklenmeyi bekleyen 2 fotoğrafın ve gönderilmeyi bekleyen 1 paylaşımın var. Çıkış yaparsan yüklenmeden silinir; paylaşım sonradan yapılamaz.',
     );
     const uploads = {
-      entries: [{ state: 'queued' }, { state: 'sent' }, { state: 'failed' }],
+      entries: [
+        { state: 'queued' },
+        { state: 'waiting' },
+        { state: 'duplicate' },
+        { state: 'failed' },
+        { state: 'sent' },
+        { state: 'uploading' },
+      ],
     } as unknown as QueueData;
-    expect(pendingUploadCount(uploads)).toBe(2);
+    expect(pendingUploadCount(uploads, () => true)).toBe(5);
+    // Fotoğrafı telefonda kalmayan yüklenemez, sayılmaz; süren istek her durumda sayılır (A23).
+    expect(pendingUploadCount(uploads, () => false)).toBe(1);
     const shares = {
       jobs: [
         { state: 'queued' },
@@ -545,7 +554,28 @@ describe('Y-07 Çıkış onayı', () => {
         { state: 'closed' },
       ],
     } as unknown as ShareQueueData;
-    expect(pendingShareCount(shares)).toBe(2);
+    const sendable = () => true;
+    expect(pendingShareCount(shares, sendable)).toBe(2);
+    // Sunucuda başarısız olmuş, yeniden sorulacak paylaşım da kaybolur (Ö-1).
+    const rechecking = {
+      jobs: [
+        { state: 'processing', recheck: true },
+        { state: 'processing', recheck: false },
+      ],
+    } as unknown as ShareQueueData;
+    expect(pendingShareCount(rechecking, sendable)).toBe(1);
+    // Artık gönderilemeyen sayılmaz; süren istek sunucuya ulaşabilir, her durumda sayılır (A23).
+    const all = {
+      jobs: [
+        { state: 'queued' },
+        { state: 'waiting' },
+        { state: 'failed' },
+        { state: 'processing', recheck: true },
+        { state: 'sending' },
+      ],
+    } as unknown as ShareQueueData;
+    expect(pendingShareCount(all, sendable)).toBe(5);
+    expect(pendingShareCount(all, () => false)).toBe(1);
   });
 });
 

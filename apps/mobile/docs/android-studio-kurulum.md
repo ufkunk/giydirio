@@ -1,11 +1,11 @@
 # Android Studio kurulumu ve emülatör (Giydirio, Android)
 
 > Sahibi: Kinji Hakari (mobil). Plan A1, karar 59 (S-266: "Ben kurarım"). Durum
-> (2026-12-23): kullanıcı "kurdum" dedi (S-273) ve SDK yerini yazdı (S-279):
-> `C:\Users\<kullanıcı>\AppData\Local\Android\Sdk`. Bu yol, ekibin çalıştığı Windows hesabında
-> değil, başka bir Windows hesabındadır; ekibin hesabından açılabildiği **doğrulanmadı** (deneme
-> komutu izin bekliyor, bölüm 2 sonu). Bölüm 1 madde 5 (emülatör oluşturma) için kullanıcıdan bilgi yok. Bölüm 2'nin
-> 3-6. maddeleri henüz yapılamadı.
+> (2026-12-25): Android Studio ekibin çalıştığı bilgisayarda **kurulu değil**, SDK yok. S-273'teki
+> "kurdum" cevabı ve S-279'daki SDK yolu başka bir bilgisayara (kullanıcının kuzeninin) aittir
+> (S-281, karar 65); burada kullanılmaz. Ekibin bilgisayarına kurulum **ertelendi, kullanıcı
+> isteyince** yapılır (S-285, 2026-12-25: "Sonra"). Bölüm 1 **ekibin çalıştığı bilgisayarda**
+> yapılır; o bitmeden bölüm 2 yapılamaz.
 > Bu belge yalnız bilgisayarda deneme ortamı içindir. Mağaza, imza ve yükleme adımları
 > [play-kapali-test.md](play-kapali-test.md) içindedir; bu kurulum onların hiçbirini yapmaz.
 
@@ -68,20 +68,24 @@ Neden bu imaj: proje `targetSdk = 36`, `compileSdk = 37`, `minSdk = 24` kullanı
 hedefle aynı sürümde çalışır. **Google Play** imajı, `expo-location` Google Play Hizmetleri
 (`play-services-location`) ile çalıştığı için gerekir.
 
-1. **SDK yolu:** `%LOCALAPPDATA%\Android\Sdk` var mı; yoksa kullanıcının yazdığı yol
-   `ANDROID_HOME` olarak oturuma verilir. Expo CLI varsayılan yolu kendisi bulur; Gradle'ı
-   doğrudan çağıran lisans betiği için `ANDROID_HOME` verilir. S-279 yolu varsayılandan farklı
-   (başka Windows hesabının profili) olduğu için iki komutta da verilir; önceki denemede oturumun
-   `ANDROID_HOME` değeri, ekibin çalıştığı Windows hesabının var olmayan yoluydu. SDK Platform 37, Build-Tools
-   37.0.0 ve NDK 27.1.12297006 yoksa ilk Gradle koşusu indirir (lisanslar sihirbazda kabul
-   edildi); inmezse SDK Manager'dan eklenir (kullanıcıya sorularak).
+1. **SDK yolu:** `%LOCALAPPDATA%\Android\Sdk` var mı bakılır. Bu bilgisayarda oturumun
+   `ANDROID_HOME` değeri zaten bu yoldur; varsayılan kurulumda ek ayar gerekmez. SDK başka yere
+   kurulduysa o yol `ANDROID_HOME` olarak oturuma verilir.
+   **Yazma izni:** SDK Platform 37, Build-Tools 37.0.0 ve NDK 27.1.12297006 yoksa ilk Gradle
+   koşusu bunları SDK klasörünün **içine** indirir. Bu yüzden komutu çalıştıran Windows hesabının
+   klasöre yazma izni olmalıdır (kendi profilindeki varsayılan yerde vardır) ve SDK lisansları
+   kabul edilmiş olmalıdır (sihirbaz, bölüm 1 madde 4). İnmezse parçalar SDK Manager'dan eklenir
+   (kullanıcıya sorularak); klasör izinleri değiştirilmez.
 2. **JDK:** Android Studio'nun JBR'ı `JAVA_HOME` olarak kullanılır
    (`C:\Program Files\Android\Android Studio\jbr`). RN Gradle eklentisi `jvmToolchain(17)` ister;
    JDK 17 yoksa Gradle foojay ile indirir (`@react-native/gradle-plugin/settings.gradle.kts`).
-3. **Cihaz görünüyor mu:** emülatör açıkken `"$ANDROID_HOME/platform-tools/adb" devices` →
-   `emulator-5554  device` satırı. Emülatör (AVD) varsayılan olarak onu oluşturan Windows
-   kullanıcısının `.android\avd` klasöründedir; başka Windows hesabında oluşturulan
-   emülatörün, ekibin çalıştığı Windows hesabının listesinde kendiliğinden görünmesi beklenmez.
+3. **Emülatör var mı, çalışıyor mu** (iki ayrı liste):
+   - `"$ANDROID_HOME/emulator/emulator" -list-avds` → **oluşturulmuş** emülatörlerin (AVD)
+     adları; kapalı olanlar da görünür. Boşsa emülatör oluşturulmamıştır (bölüm 1 madde 5).
+   - `"$ANDROID_HOME/platform-tools/adb" devices` → yalnız **şu an çalışan** emülatörler ve
+     bağlı telefonlar; beklenen satır `emulator-5554  device`. Boş olması emülatörün olmadığını
+     göstermez, kapalı olabilir: Device Manager'dan ▶ ile ya da
+     `"$ANDROID_HOME/emulator/emulator" -avd <ad>` ile başlatılır.
 4. **M1 açılış denemesi (geliştirme derlemesi):** `kombin/apps/mobile` içinde
    `npx expo run:android`. Yerel API (`http://localhost:3100`, `src/config.ts`) için
    `adb reverse tcp:3100 tcp:3100` ya da `EXPO_PUBLIC_API_URL=http://10.0.2.2:3100`.
@@ -105,33 +109,30 @@ hedefle aynı sürümde çalışır. **Google Play** imajı, `expo-location` Goo
 **2026-12-23 denemesinde öğrenilenler:**
 
 - `ANDROID_HOME` oturumda zaten `$env:LOCALAPPDATA\Android\Sdk` klasörüne ayarlı, ama
-  `npx expo run:android` bu klasörü bulamıyor ("ANDROID_HOME is set to a non-existing path").
+  `npx expo run:android` bu klasörü bulamıyor ("ANDROID_HOME is set to a non-existing path"):
+  bu bilgisayarda SDK kurulu değil (S-281).
   Lisans taraması da aynı nedenle Gradle'ın "SDK location not found" hatasında durdu; `:app`
   bağımlılıkları çözülemedi, `nativeLicenseData.json` hâlâ `"android": null`.
 - Prebuild ve Gradle 9.4.1 bu bilgisayarda çalışıyor (Gradle eklentileri derlendi); kullanılan
   JDK'nın yolu ve sürümü ayrıca doğrulanmadı.
 - Lisans betiği Windows'ta `gradlew.bat`'ı bulamıyordu; `.\gradlew.bat` ile düzeltildi.
 - `expo prebuild` `package.json`'daki `android` / `ios` komutlarını `expo run:*` yapar; lisans
-  betiği yalnız bu değişikliği geri alır (Ctrl+C ile kesilince de; koşu sırasında dosyada yapılan
-  başka düzenlemeler korunur). Prebuild elle ya da `expo run:android` ile koşarsa bu değişiklik
-  ayrıca geri alınmalıdır.
+  betiği bu değişikliği geri alır (Ctrl+C ile kesilince de). Prebuild elle ya da
+  `expo run:android` ile koşarsa bu değişiklik ayrıca geri alınmalıdır.
+- **Lisans betiği koşarken `package.json` düzenlemeyin.** Betik, geçerli JSON olarak kaydedilmiş
+  başka düzenlemeleri korumaya çalışır (dosya yeniden biçimlenebilir), ama dosyayı boş ya da
+  yarım (geçersiz JSON) bulursa koşudan önceki içeriği geri yazar; o sıradaki düzenleme kaybolur.
+  Prebuild de dosyayı kendisi yazdığı için aynı anda yapılan düzenlemeyi ezebilir.
 
-**2026-12-23, S-279 yoluyla ikinci deneme:**
-
-- `ANDROID_HOME` ve `ANDROID_SDK_ROOT` S-279 yoluyla verilen `npx expo run:android`
-  **başlamadı**: Claude Code komut için izin istedi ("requires approval"). Expo ve Gradle
-  çalışmadığı için yolun varlığı, erişim, emülatör, JDK ve SDK parçaları hakkında yeni bilgi yok.
-  `licenses:native` aynı yolu gerektirdiği için koşulmadı; `nativeLicenseData.json` hâlâ
-  `"android": null`.
-- Beklenen risk (gözlenmedi): Windows'ta bir kullanıcının `AppData` klasörü genellikle başka
-  standart kullanıcıya kapalıdır. İzin verildikten sonra erişim hatası çıkarsa klasör izinleri
-  değiştirilmez; SDK'nın ve emülatörün ekibin çalıştığı Windows hesabında kurulması istenir.
+**İkinci deneme (S-279 yolu) geçersiz:** komut izin istediği için başlamadı; verilen yol da başka
+bir bilgisayara ait olduğundan yinelenmez (S-281, karar 65). `nativeLicenseData.json` hâlâ
+`"android": null`; sıradaki deneme bu bilgisayara kurulumdan sonradır (ertelendi, S-285).
 
 Ajanlar bu adımlarda program kurmaz, mağazaya ve hesaplara bağlanmaz, commit atmaz.
 
 ## 3. Bitince bize nasıl haber verirsin
 
-Panelden veya Telegram'dan **"kurdum"** yazman yeterli. Varsa ekle:
+Panelden veya Telegram'dan **"ekibin çalıştığı bilgisayara kurdum"** yazman yeterli. Varsa ekle:
 
 - Seçtiğin sistem imajı API 36 değilse hangisi olduğu,
 - SDK yeri varsayılandan farklıysa o yol,

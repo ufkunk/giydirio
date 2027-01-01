@@ -36,6 +36,15 @@ export function pgSessionOptions(role: 'api' | 'worker' | 'cli'): string {
     : BASE_PG_SESSION_OPTIONS;
 }
 
+/**
+ * pg-boss bakımı (yalnız worker): saklama süresi dolan işler kuyruk başına en geç bu aralıkla silinir
+ * (ayarlanmazsa 24 saat). Bakım, denetim turunun içinde çalışır; aralık bir turu kıl payı kaçırırsa bir
+ * tur daha beklenir. Silme gecikmesi bu yüzden en çok ikisinin toplamıdır (~6 dk).
+ */
+export const BOSS_MAINTENANCE_SEC = 300;
+/** Denetim turu (pg-boss varsayılanıyla aynı; yukarıdaki toplam ona dayandığı için açıkça verilir). */
+export const BOSS_SUPERVISE_SEC = 60;
+
 /** `SIGTERM`'de süren işlerin bitmesi için en çok bekleme (19.2; compose `stop_grace_period: 90s`). */
 export const WORKER_SHUTDOWN_GRACE_MS = 75_000;
 

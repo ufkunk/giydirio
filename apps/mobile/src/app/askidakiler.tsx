@@ -31,6 +31,7 @@ import { SUSPENDED_TEXTS as T, suspendedDateTime } from '../moderation/texts.ts'
 import { useLeave, useModeratorGuard } from '../moderation/useModeratorGuard.ts';
 import { useIsOnline } from '../network/online.ts';
 import { StateBlock } from '../outfit/StateBlock.tsx';
+import { useNextPage } from '../query/useNextPage.ts';
 import { uniqueItems } from '../share/hooks.ts';
 import { Initial } from '../share/ShareCard.tsx';
 import {
@@ -67,6 +68,7 @@ export default function SuspendedUsersScreen() {
     refetchOnMount: 'always',
     gcTime: 0,
   });
+  const more = useNextPage(MODERATION_KEYS.suspended, query);
   const rows = useMemo(() => uniqueItems(query.data?.pages), [query.data]);
   const nextPageError = query.isFetchNextPageError ? query.error : null;
   useInvalidCursorReset(nextPageError, MODERATION_KEYS.suspended);
@@ -167,21 +169,17 @@ export default function SuspendedUsersScreen() {
         ListEmptyComponent={empty}
         ListFooterComponent={
           <PageFooter
-            loading={query.isFetchingNextPage}
-            error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : nextPageError}
-            onRetry={() => void query.fetchNextPage()}
+            loading={more.loading}
+            error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : more.error}
+            onRetry={more.retry}
             testID="suspended-next"
           />
         }
         onEndReachedThreshold={0.5}
-        onEndReached={() => {
-          if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-            void query.fetchNextPage();
-          }
-        }}
+        onEndReached={more.onEndReached}
         refreshControl={
           <RefreshControl
-            refreshing={query.isRefetching && !query.isFetchingNextPage}
+            refreshing={query.isRefetching && !more.loading}
             onRefresh={() => void query.refetch()}
           />
         }

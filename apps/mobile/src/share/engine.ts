@@ -3,13 +3,17 @@
 //
 // Kurallar:
 // - Kuyruk diske sahibinin kimliğiyle (`Me.id`) yazılır; açılışta etiket uyuşmazsa kayıt ve yerel
-//   fotoğraflar silinir. Çıkışta ve farklı kullanıcı girişinde `clear()` çalışır; aynı kullanıcı
-//   girerse kaldığı yerden sürer. Yalnız oturum sahibi kuyruğun sahibiyse gönderilir.
+//   fotoğraflar silinir. Çıkışta, farklı kullanıcı girişinde ve düşen oturumun 7 günü dolunca
+//   `clear()` çalışır; aynı kullanıcı girerse kaldığı yerden sürer. Yalnız oturum sahibi kuyruğun sahibiyse gönderilir.
 // - Her paylaşım tek istek, bütün yeniden denemelerde aynı `Idempotency-Key` (satır kimliği).
 // - Bağlantı yoksa beklenir ("Bağlantı bekleniyor"); bağlantı gelince sürer. Ağ hatası / zaman
 //   aşımında kısa bir beklemeden sonra aynı anahtarla yeniden denenir.
 // - `429 RATE_LIMITED` / `UPLOAD_PROCESSING_LIMIT`: `Retry-After` (yoksa 30 sn) beklenip aynı
 //   anahtarla sürer.
+// - `403 LEGAL_ACCEPTANCE_REQUIRED` / `426`: satır ve fotoğraf durur, kuyruk ağa çıkmaz (api/queueGate.ts).
+//   Sözleşme kabul edilince, uygulama öne gelince ya da (güncellemeden sonra) yeniden açılınca sürer.
+// - Kayıt okunamazsa (disk hatası) yokluk sayılmaz: dosyalara dokunulmaz, üzerine yazılmaz; okuma öne
+//   gelişte, bağlantıda ve yeni paylaşımda yinelenir, arada eklenen satırlar okunan kayda katılır.
 // - `202`/`200` sonrası 12.4 ile yoklanır: ilk 30 sn 2 sn, sonra 10 sn; uygulama arka plandayken
 //   yoklanmaz (1.13). `READY`: yerel fotoğraf silinir, satır biter. `FAILED`: "Paylaşılamadı,
 //   tekrar dene" (yerel fotoğraf durur).
@@ -19,12 +23,16 @@
 //   olur, fotoğraf silinir ("Bu kombin artık paylaşılamaz."; karar 37).
 // - Uygulama kapanıp açılınca gönderilmemiş satırlar aynı anahtarla yeniden gönderilir (12.3 adım 2:
 //   sunucuda kayıt varsa `200`, çift kart yok); `failed` + sunucu kaydı olanlar önce 12.4 ile
-//   doğrulanır; kabul edilmişler yoklanmaya devam eder.
+//   doğrulanır (`recheck`; oturum veya bağlantı yokken 24 saatlik pencere onlara da uygulanır);
+//   kabul edilmişler yoklanmaya devam eder.
 // - Arka planda kalıcı 4xx ret (ör. BANNED_CONTENT): satır `closed` (`closedCode` ile), yeniden
 //   denenmez. Biçimi bozuk 2xx yanıtı en çok `MAX_MALFORMED_ATTEMPTS` kez denenir, sonra `failed`.
 import type { Share } from '@kombin/contract';
 import { ApiError, NetworkError } from '../api/errors.ts';
+import { QueueGate, isGateError } from '../api/queueGate.ts';
 import type { KeyValueStorage } from '../query/persister.ts';
+import { localFileName, relocateFile } from '../upload/localFile.ts';
+import type { QueueReadState } from '../upload/types.ts';
 import { SHARE_WINDOW_MS, type LocalShareState } from './bridge.ts';
 import {
   EMPTY_SHARE_QUEUE,
@@ -57,6 +65,8 @@ export interface ShareEngineDeps {
   sessionOwner(): string | null;
   upload(job: ShareJob): Promise<Share>;
   fetchShare(id: string): Promise<Share>;
+  /** Kopyanın dosya adından bugünkü tam yolu (kayıttaki yol eskimiş olabilir, localFile.ts). */
+  locateFile(fileName: string): string;
   fileExists(uri: string): boolean;
   deleteFile(uri: string): void;
   /** Kuyruk klasörünün bütün dosyaları (sahipsiz kalanlar dahil). */
@@ -77,10 +87,11 @@ export type SubmitOutcome =
 
 const UNSENT: ReadonlySet<ShareJobState> = new Set(['queued', 'sending', 'waiting']);
 
-/** Satırı kuyrukta tutan hatalar: oturum düştü (`401`) ya da `429` bekleme sınırları. */
+/** Satırı kuyrukta tutan hatalar: oturum düştü (`401`), kapı ya da `429` bekleme sınırları. */
 function isWaitError(error: ApiError): boolean {
   return (
     error.status === 401 ||
+    isGateError(error) ||
     error.code === 'RATE_LIMITED' ||
     error.code === 'UPLOAD_PROCESSING_LIMIT'
   );
@@ -90,15 +101,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Yolun son parçası (`<id>.jpg`). */
-export function shareFileName(uri: string): string {
-  const path = uri.split(/[?#]/)[0] ?? uri;
-  return path.replace(/\/+$/, '').split('/').pop() ?? path;
+/** Oturum istek sürerken bitti (api/client.ts). */
+function isAborted(error: unknown): boolean {
+  return isRecord(error) && error.name === 'AbortError';
 }
 
 export class ShareEngine {
   private data: ShareQueueData = EMPTY_SHARE_QUEUE;
   private owner: string | null = null;
+  /** `ready` değilken klasördeki hangi dosyaların kuyruğa ait olduğu bilinmez, kayda yazılmaz. */
+  private readState: QueueReadState = 'reading';
+  /** Yalnız son başlatılan okumanın sonucu işlenir. */
+  private readRun = 0;
+  /** Yasal kabul ya da sürüm kapısı: `resume()`'a kadar istek gitmez. */
+  private readonly gate = new QueueGate();
   private readonly listeners = new Set<() => void>();
   private pauseUntil = 0;
   private sending = false;
@@ -107,6 +123,8 @@ export class ShareEngine {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollDueAt = 0;
   private writeChain: Promise<void> = Promise.resolve();
+  /** Silinmesi gereken kayıt silinemedi, diskte duruyor: yeniden okunmaz, `resume()` yine dener. */
+  private staleRecord = false;
   private generation = 0;
   /** Bu çalıştırmada kapanan satırlar: yalnız onlar akışta kart olarak kalır ("oturum boyunca"). */
   private readonly closedThisRun = new Set<string>();
@@ -124,6 +142,16 @@ export class ShareEngine {
 
   getOwner(): string | null {
     return this.owner;
+  }
+
+  isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  getReadState = (): QueueReadState => this.readState;
+
+  private get loaded(): boolean {
+    return this.readState === 'ready';
   }
 
   jobFor(wearLogId: string): ShareJob | undefined {
@@ -164,17 +192,57 @@ export class ShareEngine {
 
   // ---------- Yaşam döngüsü ----------
 
-  /** Açılışta bir kez (`owner` = güvenli depodaki önbellek sahibi). */
-  async load(owner: string | null): Promise<void> {
+  /**
+   * Açılışta bir kez (`owner` = güvenli depodaki önbellek sahibi).
+   * Etiket okunamadıysa (`undefined`) kayda ve dosyalara dokunulmaz; aynı kişi girince yüklenir.
+   */
+  async load(owner: string | null | undefined): Promise<void> {
+    if (owner === undefined) {
+      this.readRun += 1;
+      this.forget();
+      return;
+    }
+    await this.read(owner, true);
+  }
+
+  /** Kayıt okunamadı: diskte ne olduğu bilinmiyor. */
+  private forget(): void {
+    this.readState = 'unreadable';
+    this.owner = null;
+    this.data = EMPTY_SHARE_QUEUE;
+    this.emit();
+  }
+
+  /** Açılışta okunamamış kaydı yeniden okur. */
+  private async reload(): Promise<void> {
+    const owner = this.deps.sessionOwner();
+    if (owner !== null) await this.read(owner, false);
+  }
+
+  /**
+   * `cleanup`: kayıtsız dosyalar da silinir. Uygulama kullanılırken yinelenen okumada silinmez:
+   * klasörde formdaki, kuyruğa verilmemiş fotoğraf olabilir.
+   */
+  private async read(owner: string | null, cleanup: boolean): Promise<void> {
     const generation = this.generation;
+    this.readRun += 1;
+    const run = this.readRun;
+    const current = () => generation === this.generation && run === this.readRun;
     let stored: StoredShareQueue | null = null;
     let raw: string | null;
     try {
       raw = await this.deps.storage.getItem(SHARE_QUEUE_STORAGE_KEY);
     } catch {
-      raw = null;
+      if (!current()) return;
+      if (this.loaded) this.forget();
+      else if (this.readState === 'reading') {
+        // İlk okuma: o sırada eklenen satırlar bellekte kalır.
+        this.readState = 'unreadable';
+        this.emit();
+      }
+      return;
     }
-    if (raw !== null) {
+    if (raw !== null && !this.staleRecord) {
       try {
         const parsed = JSON.parse(raw) as unknown;
         if (
@@ -182,7 +250,8 @@ export class ShareEngine {
           parsed.version === 1 &&
           typeof parsed.owner === 'string' &&
           isRecord(parsed.data) &&
-          Array.isArray(parsed.data.jobs)
+          Array.isArray(parsed.data.jobs) &&
+          parsed.data.jobs.every(isRecord)
         ) {
           stored = parsed as unknown as StoredShareQueue;
         }
@@ -190,46 +259,52 @@ export class ShareEngine {
         stored = null;
       }
     }
-    if (generation !== this.generation) return;
+    if (!current()) return;
+    // Kayıt okunamazken eklenen satırlar yalnız bellektedir.
+    const held = this.loaded || this.owner !== owner ? [] : this.data.jobs;
+    this.readState = 'ready';
+    this.owner = owner;
+    const records = (stored?.data.jobs ?? []).map((job) =>
+      relocateFile(job, (name) => this.deps.locateFile(name)),
+    );
 
     if (stored === null || owner === null || stored.owner !== owner) {
-      for (const job of stored?.data.jobs ?? []) this.safeDeleteFile(job.fileUri);
-      this.safeDeleteAllFiles();
-      if (raw !== null) {
-        await this.deps.storage.removeItem(SHARE_QUEUE_STORAGE_KEY).catch(() => undefined);
+      for (const job of records) this.safeDeleteFile(job.fileUri);
+      if (held.length > 0) {
+        if (cleanup) this.pruneFiles();
+        this.persist();
+        this.emit();
+        this.pump();
+        return;
       }
-      this.owner = owner;
+      if (cleanup) this.safeDeleteAllFiles();
       this.data = EMPTY_SHARE_QUEUE;
       this.emit();
+      if (raw !== null) await this.removeRecord();
       return;
     }
 
-    this.owner = owner;
     const now = this.deps.now();
-    const referenced = new Set(
-      stored.data.jobs.flatMap((job) => (job.fileUri === null ? [] : [shareFileName(job.fileUri)])),
-    );
-    try {
-      for (const uri of this.deps.listFiles?.() ?? []) {
-        if (!referenced.has(shareFileName(uri))) this.safeDeleteFile(uri);
-      }
-    } catch {
-      // Klasör okunamazsa sonraki açılışta yeniden denenir.
-    }
+    // Aynı kayda bu arada yeni satır eklendiyse eskisinin yerini alır (`submit` ile aynı).
+    const isReplaced = (job: ShareJob) => held.some((other) => other.wearLogId === job.wearLogId);
+    for (const job of records) if (isReplaced(job)) this.safeDeleteFile(job.fileUri);
+    const kept = records.filter((job) => !isReplaced(job));
     this.data = {
-      removedNotice: stored.data.removedNotice === true,
-      jobs: stored.data.jobs.map((job): ShareJob => {
+      removedNotice: stored.data.removedNotice === true || this.data.removedNotice,
+      jobs: kept.map((job): ShareJob => {
         // Uygulama gönderim sırasında kapandı: istek sunucuya ulaşmış olabilir (Kugisaki K-4). Satır
         // aynı `Idempotency-Key` ile yeniden gönderilir; sunucuda kayıt varsa 12.3 `200` döner
         // (gövde okunmaz) ve çift paylaşım ya da çift kart oluşmaz.
         if (UNSENT.has(job.state)) return { ...job, state: 'queued' };
         // `failed` + sunucu kaydı: önce 12.4 ile durum doğrulanır (READY ise satır biter).
         if (job.state === 'failed' && job.shareId !== null) {
-          return { ...job, state: 'processing', acceptedAt: now };
+          return { ...job, state: 'processing', acceptedAt: now, recheck: true };
         }
         return job;
       }),
     };
+    if (held.length > 0) this.data = { ...this.data, jobs: [...this.data.jobs, ...held] };
+    if (cleanup) this.pruneFiles();
     this.expire();
     this.persist();
     this.emit();
@@ -237,26 +312,45 @@ export class ShareEngine {
     this.schedulePoll(0);
   }
 
-  /** Çıkış, hesap silme ve farklı kullanıcı girişi (session/userData.ts temizleyicisi). */
+  /** Kayıttaki satırlara ait olmayan yerel fotoğrafları siler; kuyruk yüklenmediyse dokunmaz. */
+  pruneFiles(): void {
+    if (!this.loaded) return;
+    const referenced = new Set(
+      this.data.jobs.flatMap((job) => (job.fileUri === null ? [] : [localFileName(job.fileUri)])),
+    );
+    try {
+      for (const uri of this.deps.listFiles?.() ?? []) {
+        if (!referenced.has(localFileName(uri))) this.safeDeleteFile(uri);
+      }
+    } catch {
+      // Klasör okunamazsa sonraki açılışta yeniden denenir.
+    }
+  }
+
+  /** Çıkış, hesap silme, farklı kullanıcı girişi, 7 günün dolması (session/userData.ts). */
   async clear(): Promise<void> {
     this.generation += 1;
     this.stopTimers();
     const jobs = this.data.jobs;
     this.data = EMPTY_SHARE_QUEUE;
     this.owner = null;
+    this.readState = 'ready';
+    this.gate.open();
     this.sending = false;
     this.polling = false;
     this.pauseUntil = 0;
     this.closedThisRun.clear();
     for (const job of jobs) this.safeDeleteFile(job.fileUri);
     this.safeDeleteAllFiles();
-    await this.writeChain;
-    await this.deps.storage.removeItem(SHARE_QUEUE_STORAGE_KEY).catch(() => undefined);
+    await this.removeRecord();
     this.emit();
   }
 
-  /** Bağlantı geldi, uygulama öne geldi veya oturum açıldı. */
+  /** Bağlantı geldi, uygulama öne geldi, oturum açıldı veya sözleşme kabul edildi. */
   resume(): void {
+    this.gate.open();
+    if (!this.loaded) void this.reload();
+    this.retryRemoval();
     this.expire();
     this.pump();
     this.schedulePoll(0);
@@ -269,6 +363,7 @@ export class ShareEngine {
    * `error`'da satır kuyruktan çıkar ve fotoğraf dosyası formda kalır (silinmez).
    */
   async submit(share: NewShare): Promise<SubmitOutcome> {
+    if (!this.loaded) await this.reload();
     const sessionOwner = this.deps.sessionOwner();
     if (sessionOwner === null) {
       return {
@@ -281,6 +376,7 @@ export class ShareEngine {
       this.data = EMPTY_SHARE_QUEUE;
       this.owner = sessionOwner;
     }
+    this.gate.open();
     const now = this.deps.now();
     const job: ShareJob = {
       ...share,
@@ -315,6 +411,7 @@ export class ShareEngine {
       this.close([job.id]);
       return false;
     }
+    this.gate.open();
     this.patch(job.id, { state: 'queued', malformedAttempts: 0 });
     this.pump();
     return true;
@@ -330,7 +427,12 @@ export class ShareEngine {
   // ---------- İç işleyiş ----------
 
   private canSend(): boolean {
-    return this.owner !== null && this.deps.sessionOwner() === this.owner && this.deps.isOnline();
+    return (
+      !this.gate.isClosed &&
+      this.owner !== null &&
+      this.deps.sessionOwner() === this.owner &&
+      this.deps.isOnline()
+    );
   }
 
   private pump(): void {
@@ -361,6 +463,7 @@ export class ShareEngine {
     const job = this.data.jobs.find((entry) => entry.id === id);
     if (!job) return { kind: 'queued', offline: false };
     const generation = this.generation;
+    const ticket = this.gate.ticket();
     this.sending = true;
     this.patch(id, { state: 'sending' });
     try {
@@ -374,7 +477,7 @@ export class ShareEngine {
         this.update((data) => ({ ...data, jobs: data.jobs.filter((other) => other.id !== id) }));
         return { kind: 'error', error };
       }
-      return this.sendFailed(id, error);
+      return this.sendFailed(id, error, ticket);
     } finally {
       if (generation === this.generation) this.sending = false;
     }
@@ -386,6 +489,7 @@ export class ShareEngine {
       state: 'processing',
       shareId: share.id,
       acceptedAt: now,
+      recheck: false,
       malformedAttempts: 0,
     });
     this.deps.onServerChange();
@@ -394,9 +498,9 @@ export class ShareEngine {
     this.schedulePoll(FAST_POLL_MS);
   }
 
-  private sendFailed(id: string, error: unknown): SubmitOutcome {
-    if (error instanceof NetworkError) {
-      // Ağ hatası / zaman aşımı: sırada kalır, aynı anahtarla yeniden denenir. P-11'deki "Bağlantı
+  private sendFailed(id: string, error: unknown, ticket: number): SubmitOutcome {
+    if (error instanceof NetworkError || isAborted(error)) {
+      // Ağ hatası, zaman aşımı ya da oturum düşünce kesilen istek (bozuk yanıt sayılmaz): sırada kalır, aynı anahtarla yeniden denenir. P-11'deki "Bağlantı
       // yok" notu yalnız telefon gerçekten bağlantısızken; zaman aşımında Akış'taki kart sürer.
       this.patch(id, { state: 'queued' });
       this.backoff(NETWORK_BACKOFF_MS);
@@ -416,7 +520,8 @@ export class ShareEngine {
       this.backoff(NETWORK_BACKOFF_MS);
       return { kind: 'queued', offline: false };
     }
-    if (error.status === 401) {
+    if (error.status === 401 || isGateError(error)) {
+      if (isGateError(error)) this.gate.close(ticket);
       this.patch(id, { state: 'queued' });
       return { kind: 'queued', offline: false };
     }
@@ -464,8 +569,10 @@ export class ShareEngine {
       this.drop([id]);
       this.deps.onServerChange();
     } else if (share.status === 'FAILED') {
-      this.patch(id, { state: 'failed', acceptedAt: null });
+      this.patch(id, { state: 'failed', acceptedAt: null, recheck: false });
       this.deps.onServerChange();
+    } else if (this.data.jobs.some((job) => job.id === id && job.recheck)) {
+      this.patch(id, { recheck: false });
     }
   }
 
@@ -478,12 +585,17 @@ export class ShareEngine {
     this.polling = true;
     try {
       for (const job of jobs) {
+        const ticket = this.gate.ticket();
         try {
           const share = await this.deps.fetchShare(job.shareId as string);
           if (generation !== this.generation) return;
           this.applyShare(job.id, share);
         } catch (error) {
           if (generation !== this.generation) return;
+          if (isGateError(error)) {
+            this.gate.close(ticket);
+            return;
+          }
           if (error instanceof ApiError && error.status === 404) {
             // Paylaşım artık yok (silindi): satır biter.
             this.drop([job.id]);
@@ -549,7 +661,10 @@ export class ShareEngine {
         if (!Number.isFinite(created) || now - created >= CLOSED_RETENTION_MS) toDrop.push(job.id);
         continue;
       }
-      if (job.state === 'processing' || job.state === 'sending') continue;
+      if (job.state === 'sending') continue;
+      // Sunucunun işlediği paylaşıma pencere uygulanmaz. Son bilinen hâli "başarısız" olan, hemen
+      // sorulabiliyorsa önce doğrulanır; sorulamıyorsa fotoğrafı 24 saatten uzun beklemez.
+      if (job.state === 'processing' && (!job.recheck || this.canSend())) continue;
       if (!this.windowOpen(job, now) || !this.hasLocalFile(job)) toClose.push(job.id);
     }
     if (toClose.length > 0) this.close(toClose);
@@ -602,15 +717,48 @@ export class ShareEngine {
 
   private persist(): void {
     const owner = this.owner;
-    if (owner === null) return;
+    if (owner === null || !this.loaded) return;
     const generation = this.generation;
     const record: StoredShareQueue = { version: 1, owner, data: this.data };
     this.writeChain = this.writeChain
       .then(async () => {
         if (generation !== this.generation) return;
         await this.deps.storage.setItem(SHARE_QUEUE_STORAGE_KEY, JSON.stringify(record));
+        this.staleRecord = false;
       })
       .catch(() => undefined);
+  }
+
+  /** Yazmalarla aynı sıradadır: sonradan yazılan kaydı silmez. Hata çağıranı durdurmaz. */
+  private removeRecord(): Promise<void> {
+    this.writeChain = this.writeChain
+      .then(() => this.deps.storage.removeItem(SHARE_QUEUE_STORAGE_KEY))
+      .then(
+        () => {
+          this.staleRecord = false;
+        },
+        () => {
+          this.staleRecord = true;
+        },
+      );
+    return this.writeChain;
+  }
+
+  /** Kuyruğun yeni sahibi varsa eski kaydın üzerine onun kuyruğu yazılır, yoksa kayıt silinir. */
+  private retryRemoval(): void {
+    if (!this.staleRecord) return;
+    if (this.owner === null) void this.removeRecord();
+    else this.persist();
+  }
+
+  /** Yalnız testler: yeni açılan uygulama gibi, kayıt henüz hiç okunmadı. */
+  resetForTests(): void {
+    this.readRun += 1;
+    this.staleRecord = false;
+    this.readState = 'reading';
+    this.owner = null;
+    this.data = EMPTY_SHARE_QUEUE;
+    this.emit();
   }
 
   /** Yalnız testler: bekleyen disk yazmaları. */

@@ -67,13 +67,31 @@ function standardTexts() {
   return texts;
 }
 
+/** Windows'ta Ctrl+C ile biten sürecin çıkış kodu (STATUS_CONTROL_C_EXIT). */
+const WINDOWS_CTRL_C_EXIT = 0xc000013a;
+
+/** SIGINT/SIGHUP iletilmeden önce, uçbirimden sinyal almış alt sürece tanınan süre. */
+const FORWARD_DELAY_MS = 1000;
+
+const signalExitCode = (signal) => 128 + (constants.signals[signal] ?? 0);
+
+/**
+ * Alt süreç sinyalle bittiyse 128 + sinyal numarası, yoksa `undefined` (olağan hata, betik 1 ile
+ * çıkar). Sinyali kendisi yakalayan süreçler (JVM, kabuk) bunu çıkış koduyla bildirir (130, 143).
+ */
+function interruptedExitCode(code, signal) {
+  if (signal) return signalExitCode(signal);
+  if (code === WINDOWS_CTRL_C_EXIT) return signalExitCode('SIGINT');
+  return Object.values(constants.signals).includes(code - 128) ? code : undefined;
+}
+
 /**
  * Linux/macOS'ta (CI) kabuksuz çalışır, argümanlar olduğu gibi geçer. Windows'ta `npx` (.cmd) ve
  * `gradlew.bat` yalnız cmd ile çalışabildiği için kabuk kullanılır; argümanlar `quoteForCmd` ile
  * tırnaklanır (boşluklu yollar bölünmez). Eşzamansızdır: `spawnSync` beklerken sinyal
- * dinleyicileri çalışamaz.
+ * dinleyicileri çalışamaz. Hatanın `exitCode`'u yalnız sinyalle kesilmede doludur.
  */
-function run(command, args, cwd, label) {
+export function run(command, args, cwd, label) {
   const windows = process.platform === 'win32';
   const finalArgs = windows ? args.map(quoteForCmd) : args;
   console.log(`> ${command} ${finalArgs.join(' ')}`);
@@ -84,18 +102,43 @@ function run(command, args, cwd, label) {
       shell: windows,
       env: { ...process.env, CI: process.env.CI ?? '1', EXPO_NO_TELEMETRY: '1' },
     });
-    // Ctrl+C uçbirimden alt sürece de gider; yalnız bu sürece gönderilen SIGTERM elle iletilir.
-    const forward = () => child.kill('SIGTERM');
-    process.on('SIGTERM', forward);
+    // Yalnız bu sürece gönderilen sinyal (`kill -INT <pid>`) alt sürece iletilir. Uçbirimde Ctrl+C
+    // ve pencere kapanması alt sürece zaten gider; ikinci kez gitmesin diye SIGINT/SIGHUP kısa bir
+    // bekleme sonunda, alt süreç hâlâ çalışıyorsa bir kez iletilir. SIGTERM hemen iletilir.
+    // Windows'ta `child.kill` sinyal değil zorla kapatmadır (cmd ölür, torunları kalır); orada
+    // SIGINT/SIGHUP dinlenmez. Bu yüzden Windows'ta Gradle adımında Ctrl+C betiği 130 vermeden hemen
+    // bitirir; package.json o ana kadar geri yazılmış olduğundan bu zararsızdır.
+    // SIGHUP alt sürece SIGTERM olarak gider: npx'in SIGHUP'ı kendi alt sürecine iletmeyip ölmesi,
+    // `expo prebuild`'in de sahipsiz sürmesi olasıdır. Çıkış kodu yine 129'dur (`received`).
+    let received = null;
+    const timers = [];
+    const listeners = (windows ? ['SIGTERM'] : ['SIGTERM', 'SIGINT', 'SIGHUP']).map((signal) => {
+      const forwarded = signal === 'SIGHUP' ? 'SIGTERM' : signal;
+      let scheduled = false;
+      const forward = () => {
+        received ??= signal;
+        if (signal === 'SIGTERM') child.kill(signal);
+        else if (!scheduled) timers.push(setTimeout(() => child.kill(forwarded), FORWARD_DELAY_MS));
+        scheduled = true;
+      };
+      return [signal, forward];
+    });
+    for (const [signal, forward] of listeners) process.on(signal, forward);
     const settle = (error) => {
-      process.off('SIGTERM', forward);
+      for (const timer of timers) clearTimeout(timer);
+      for (const [signal, forward] of listeners) process.off(signal, forward);
       if (error) reject(error);
       else done();
     };
     child.once('error', (error) => settle(new Error(`${label} başlatılamadı (${error.message}).`)));
-    child.once('close', (code, signal) =>
-      settle(code === 0 ? null : new Error(`${label} başarısız (çıkış ${code ?? signal}).`)),
-    );
+    child.once('close', (code, signal) => {
+      // Sinyal alındıysa alt süreç 0 ya da 1 ile bitse de koşu kesilmiş sayılır.
+      if (received) return settle(new InterruptedError(received));
+      if (code === 0) return settle(null);
+      const error = new Error(`${label} başarısız (çıkış ${code ?? signal}).`);
+      error.exitCode = interruptedExitCode(code, signal);
+      return settle(error);
+    });
   });
 }
 
@@ -103,7 +146,7 @@ function run(command, args, cwd, label) {
 export class InterruptedError extends Error {
   constructor(signal) {
     super(`Tarama kesildi (${signal}); lisans dosyası yazılmadı.`);
-    this.exitCode = 128 + (constants.signals[signal] ?? 0);
+    this.exitCode = signalExitCode(signal);
   }
 }
 
@@ -128,8 +171,10 @@ export async function withPackageJsonRestored(
       if (text !== current) writeFileSync(packagePath, text);
       if (status === 'merged') {
         warn('Uyarı: package.json koşu sırasında düzenlenmiş; yalnız prebuild değişikliği alındı.');
+      } else if (status === 'repaired') {
+        warn('Uyarı: package.json boş ya da yarım kalmış; koşudan önceki içerik geri yazıldı.');
       } else if (status === 'unreadable') {
-        warn('Uyarı: package.json okunamadı, dokunulmadı; android/ios komutlarına elle bakın.');
+        warn('Uyarı: package.json koşudan önce de geçersizdi, dokunulmadı; elle bakın.');
       }
     } catch (error) {
       warn(`Uyarı: package.json geri yazılamadı (${error.message}); elle bakın.`);

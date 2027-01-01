@@ -23,7 +23,10 @@ export interface ShareJob {
   readonly caption: string;
   /** Gösterilecek parçalar, sırasıyla (`[]` = "Tümünü gizle"). Kuyrukta değiştirilmez (12.3). */
   readonly itemIds: readonly string[];
-  /** EXIF/GPS'siz yerel kopya; `READY`'de, pencere kapanınca ve çıkışta silinir. */
+  /**
+   * EXIF/GPS'siz yerel kopya; `READY`'de, pencere kapanınca ve çıkışta silinir. Diskten okunan
+   * kayıtta yalnız dosya adı geçerlidir, yol okurken yeniden kurulur (upload/localFile.ts).
+   */
   readonly fileUri: string | null;
   readonly state: ShareJobState;
   /** Sunucudaki paylaşım (`202`/`200` sonrası). */
@@ -31,6 +34,11 @@ export interface ShareJob {
   /** Kabul anı (yoklama aralığı: ilk 30 sn 2 sn, sonra 10 sn; sözleşme 1.13). */
   readonly acceptedAt: number | null;
   readonly createdAt: number;
+  /**
+   * `processing` iken: satır başarısızdı, uygulama yeniden açılınca durumu sunucudan (12.4) henüz
+   * doğrulanmadı.
+   */
+  readonly recheck?: boolean;
   /** Biçimi bozuk 2xx yanıtından sonraki ardışık deneme sayısı (sınırlı; Kugisaki K-1). */
   readonly malformedAttempts?: number;
   /**

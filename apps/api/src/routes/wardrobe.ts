@@ -15,9 +15,10 @@ import {
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { AppContext } from '../context.ts';
 import type { Prisma, Tx } from '../db.ts';
-import { ApiError, assertNoBody, parseOrThrow } from '../errors.ts';
+import { ApiError, assertNoBody, errorLogFields, parseOrThrow } from '../errors.ts';
 import { withTx } from '../lib/tx.ts';
 import { handleCleanupFailure, handleCutoutUpload } from '../wardrobe/cutout.ts';
+import { countOnDelete, itemAttempt } from '../wardrobe/deleted-crash.ts';
 import {
   computeTagged,
   decodeCursor,
@@ -26,6 +27,7 @@ import {
   ITEM_INCLUDE,
   toWardrobeItem,
 } from '../wardrobe/items.ts';
+import { crashClosure } from '../wardrobe/transitions.ts';
 import { handleUpload } from '../wardrobe/upload.ts';
 
 function userOf(request: FastifyRequest): string {
@@ -273,15 +275,24 @@ export async function wardrobeRoutes(app: FastifyInstance, ctx: AppContext): Pro
     for (let attempt = 1; ; attempt++) {
       const wearLogs = await soleWearLogs(ctx.prisma, userId, itemId);
       try {
-        await withTx(ctx.prisma, async (tx) => {
+        const braked = await withTx(ctx.prisma, async (tx) => {
           if (wearLogs.length > 0) {
             await tx.$queryRaw`
               SELECT id FROM shares WHERE wear_log_id = ANY(${wearLogs}::uuid[]) ORDER BY id FOR UPDATE`;
           }
-          const locked = await tx.$queryRaw<{ id: string }[]>`
-            SELECT id FROM wardrobe_items
+          const [locked] = await tx.$queryRaw<
+            {
+              status: string;
+              open_attempts: number;
+              cleanup_status: string | null;
+              cutout_open_attempts: number;
+            }[]
+          >`
+            SELECT status::text AS status, open_attempts, cleanup_status::text AS cleanup_status,
+                   cutout_open_attempts
+              FROM wardrobe_items
              WHERE id = ${itemId}::uuid AND owner_id = ${userId}::uuid FOR UPDATE`;
-          if (locked.length === 0) throw new ApiError('NOT_FOUND');
+          if (!locked) throw new ApiError('NOT_FOUND');
           const again = await soleWearLogs(tx, userId, itemId);
           if (again.some((id) => !wearLogs.includes(id))) {
             // Yeni kayıt paylaşıma bağlıysa kilitlenmemiş paylaşım var: baştan.
@@ -296,8 +307,20 @@ export async function wardrobeRoutes(app: FastifyInstance, ctx: AppContext): Pro
           if (again.length > 0) {
             await tx.$executeRaw`DELETE FROM wear_logs WHERE id = ANY(${again}::uuid[])`;
           }
+          // Çökmüş kaydın silinmesi: sayaçlar medya cascade'inden önce (1.10).
+          const attempt = itemAttempt(locked);
+          const brake =
+            attempt !== null &&
+            (await countOnDelete(ctx, tx, { ...attempt, recordId: itemId, ownerId: userId }));
           await tx.$executeRaw`DELETE FROM wardrobe_items WHERE id = ${itemId}::uuid`;
+          return brake;
         });
+        if (braked) {
+          // Yanıt kapatmayı beklemez; yarıda kalırsa kalanları deneme başı freni kapatır.
+          void crashClosure(ctx, userId).catch((err: unknown) =>
+            request.log.error({ err: errorLogFields(err) }, 'Toplu kapatma tamamlanamadı'),
+          );
+        }
         return reply.code(204).send();
       } catch (err) {
         if (!(err instanceof DeleteRetry)) throw err;

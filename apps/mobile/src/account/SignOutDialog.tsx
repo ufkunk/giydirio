@@ -3,6 +3,7 @@
 // "Çıkış" onay sormaz (accountActions.leaveSuspended).
 // - Kuyruk boş: birincil "Çıkış yap", tehlikesiz.
 // - Bekleyen yükleme/paylaşım: sayılarıyla uyarı cümlesi; tehlikeli biçim (uyarı simgesi + kırmızı).
+//   Okunamayan kuyruk için adetsiz cümle; çıkış yine engellenmez.
 // - Bağlantı yok: bilgi satırı; çıkış engellenmez (yerel temizlik her durumda, istek düşse de).
 // - Çıkılıyor: düğmede gösterge; "Vazgeç", pencere dışı ve geri tuşu yok sayılır.
 import { useQueryClient } from '@tanstack/react-query';

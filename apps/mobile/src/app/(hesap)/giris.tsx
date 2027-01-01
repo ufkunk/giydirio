@@ -5,6 +5,9 @@
 //   başka tanımlayıcı yazılınca düğme açılır (loginLocks.ts). `429 RATE_LIMITED`: aynı düzen.
 // - S-04: oturum `401` ile düştüyse üstte "Oturumun sona erdi, yeniden giriş yap." (başarılı girişe
 //   kadar durur). Alanlar boştur; önceki kullanıcının adı gösterilmez.
+// - Silinme uyarısı (h1-uyari, S-304): gönderilmemiş fotoğraf veya paylaşım bekliyorsa aynı yerde
+//   sarı kutu. S-04 cümlesi onun kalın ilk satırı olur, ayrı mavi kutu çıkmaz; "Şifren değişti…"
+//   kutusuyla birlikteyse yazılmaz.
 // - `403 ACCOUNT_SUSPENDED` (doğru şifre, askıdaki hesap): S-06 askı ekranı (askida.tsx).
 // - "Kodu girmedin mi? Kodu yeniden gönder" her zaman görünür (KOMBIN-HESAP-02) → H-04; girişte
 //   yazılan şifre yalnız bellekte H-03'e taşınır (hâl (c)).
@@ -14,6 +17,8 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { StyleSheet, Text, View, type TextInputInstance } from 'react-native';
 import { clearAccountDeletedNotice, useAccountDeletedNotice } from '../../account/deletion.ts';
+import { useUnsentNotice } from '../../account/unsentNotice.ts';
+import { UnsentNoticeBox } from '../../account/UnsentNoticeBox.tsx';
 import { login } from '../../auth/api.ts';
 import {
   forgetPassword,
@@ -83,6 +88,7 @@ export default function LoginScreen() {
     }, []),
   );
   const accountDeleted = useAccountDeletedNotice();
+  const unsent = useUnsentNotice();
 
   const lock = activeLock(identifier);
   const lockSeconds = useRemainingSeconds(lock?.until ?? null);
@@ -182,7 +188,12 @@ export default function LoginScreen() {
       <Text accessibilityRole="header" style={[styles.title, { color: colors.text }]}>
         {T.loginTitle}
       </Text>
-      {session.status === 'expired' ? (
+      {unsent ? (
+        <UnsentNoticeBox
+          notice={unsent}
+          sessionExpired={session.status === 'expired' && !passwordChanged}
+        />
+      ) : session.status === 'expired' ? (
         <MessageBox kind="info" icon="bilgi" text={T.sessionExpired} testID="notice-expired" />
       ) : null}
       {accountDeleted ? (

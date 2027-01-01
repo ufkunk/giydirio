@@ -5,6 +5,8 @@
 // - `401` (oturumlu istekte): jeton silinir, süren bütün oturumlu istekler iptal edilir
 //   (session.handleUnauthorized). Jeton yokken oturumlu istek ağa hiç çıkmaz: IP sınırına
 //   girmesin (sözleşme 1.2 gerekçesi).
+// - Oturum istek yoldayken bittiyse geç gelen yanıt çağırana verilmez (iptal gibi biter): silinen
+//   önbelleği geri yazmasın (S-300).
 // - `426`: "Güncelle" ekranı açılır (updateGate).
 // - Yanıt gövdesi şemayla katı doğrulanmaz: sözleşme 1.1 "istemci bilinmeyen alanları yok sayar"
 //   (contract'taki `strictObject` yanıt şemaları sunucu testleri içindir).
@@ -47,6 +49,12 @@ export interface ApiRequestOptions {
 }
 
 export const DEFAULT_TIMEOUT_MS = 15_000;
+
+function sessionEndedError(): Error {
+  const error = new Error('Oturum istek sürerken bitti.');
+  error.name = 'AbortError';
+  return error;
+}
 
 /**
  * Süren oturumlu istekler (sorgu ve mutation): ilk `401`'de ve çıkışta hepsi iptal edilir
@@ -236,7 +244,6 @@ export async function apiRequestWithStatus<T>(
       throw new NetworkError();
     } finally {
       unlink();
-      inFlightAuthed.delete(controller);
     }
     const receivedAt = performance.now();
     const serverDate = parseHttpDate(response.headers.get('date'));
@@ -249,6 +256,10 @@ export async function apiRequestWithStatus<T>(
       handleUnauthorized(token);
       throw await toApiError(response);
     }
+    const checkSession = () => {
+      if (auth && !keepOnSignOut && getSessionToken() !== token) throw sessionEndedError();
+    };
+    checkSession();
     if (!response.ok) {
       const error = await toApiError(response);
       if (auth && error.status === 403 && error.code === 'LEGAL_ACCEPTANCE_REQUIRED') {
@@ -267,6 +278,7 @@ export async function apiRequestWithStatus<T>(
       if (controller.signal.aborted && !timedOut) throw error;
       throw new NetworkError();
     }
+    checkSession();
     return {
       status: response.status,
       data: (text === '' ? undefined : JSON.parse(text)) as T,
@@ -275,5 +287,6 @@ export async function apiRequestWithStatus<T>(
     };
   } finally {
     clearTimeout(timer);
+    inFlightAuthed.delete(controller);
   }
 }

@@ -22,7 +22,7 @@ Gizlilikle ilgili soruların ve başvuruların için: {{SUPPORT_EMAIL}}.
 
 ## Hangi verileri, neden ve ne kadar süre işliyoruz
 
-Aşağıda işlediğimiz bütün kişisel veriler, amaçları ve saklama süreleriyle yazılıdır. "Hesap durdukça" ifadesi, hesabını silene kadar demektir; hesabını silince ne olduğu "Hesabını ve verilerini silme" bölümündedir.
+Aşağıda işlediğimiz bütün kişisel veriler, amaçları ve saklama süreleriyle yazılıdır. "Hesap durdukça" ifadesi, hesabını silene kadar demektir; hesabını silince ne olduğu "Hesabını ve verilerini silme" bölümündedir. Sunucumuzun arka plan işleri durursa bu işlerin yaptığı silmeler gecikir ve bu metindeki süreler uzayabilir (ör. e-postası doğrulanmamış hesap, kayıtta ayrılan veya silinen hesaptan kalan kilitli kullanıcı adı, bildirimler, hata kayıtları, e-posta gönderim kayıtları, silinen hesabın kimliğini taşıyan iş kayıtları ve tek tek ya da hesabınla birlikte sildiğin fotoğrafların dosyaları); işler yeniden başladıktan sonra silme tamamlanır.
 
 **Hesap bilgilerin**
 
@@ -45,14 +45,14 @@ Aşağıda işlediğimiz bütün kişisel veriler, amaçları ve saklama sürele
 
 **Gardırobun ve paylaşımların**
 
-- Kıyafet fotoğrafların (arka planı temizlenmemiş görüntü ve temizlenmiş kesik görüntü), etiketleri, her parça için hangi görünümün kullanıldığı ve temizleme durumu, Kirli/Temiz durumu, paylaşım fotoğrafların, açıklamaları ve paylaşımdaki parça görsellerinin kopyaları.
+- Kıyafet fotoğrafların (arka planı temizlenmemiş görüntü ve temizlenmiş kesik görüntü), fotoğraf dosyasının geri çevrilemeyen özeti (aynı fotoğrafı yeniden yüklediğini anlamak için), fotoğraftan otomatik önerilen renk, etiketleri, her parça için hangi görünümün kullanıldığı ve temizleme durumu, Kirli/Temiz durumu, paylaşım fotoğrafların, açıklamaları, paylaşımdaki parça görsellerinin kopyaları ve paylaşımla birlikte saklanan aktivite ile o günün havası (en yüksek sıcaklık ve yağış bilgisi ya da elle seçtiğin mevsim).
 - Fotoğraflardaki konum bilgisi (EXIF/GPS) sunucuda silinir.
 - Amaç: gardırobunu tutmak, sana kombin önermek ve seçtiğin kombinleri arkadaşlarınla paylaşmak.
 - Süre: hesap durdukça veya sen silene kadar.
 
 **Uygulamadaki etkileşimlerin**
 
-- "Giydiklerim" kayıtların, "Beğendiğim kombinler" listen, önerilere verdiğin geri bildirimler, beğenilerin, arkadaşlıkların ve bekleyen arkadaşlık isteklerin, engellediğin kişiler.
+- "Giydiklerim" kayıtların (tarih, giydiğin parçalar, seçtiğin aktivite ve o günün havası: en yüksek sıcaklık ve yağış bilgisi ya da elle seçtiğin mevsim), "Beğendiğim kombinler" listen, önerilere verdiğin geri bildirimler, beğenilerin, arkadaşlıkların ve bekleyen arkadaşlık isteklerin, engellediğin kişiler.
 - Amaç: giydiklerini ve beğendiğin kombinleri sana göstermek, önerileri geri bildirimlerine göre iyileştirmek, arkadaşlıkları ve paylaşımların görünürlüğünü yönetmek, engellediğin kişileri senden uzak tutmak.
 - Süre: hesap durdukça.
 - Bir "Bunu giydim" kaydının hangi güne ait olduğu telefonunun saat dilimine göre hesaplanır; saat dilimi saklanmaz, yalnız tarih saklanır.
@@ -69,7 +69,7 @@ Aşağıda işlediğimiz bütün kişisel veriler, amaçları ve saklama sürele
 
 **Konum ve kayıtlı şehir (ikisi ayrı şeylerdir)**
 
-- **Konumun:** Yalnız izin verirsen ve yalnız günün havasını almak için kullanılır. Telefonun, konumu göndermeden önce en az 3 km²'lik bir alana, yani yaklaşık 2 km'ye yuvarlar; sunucu aynı yuvarlamayı yeniden yapar. Konumun veritabanına ve sunucu kayıtlarına yazılmaz, kimliğinle eşleştirilmez. Aynı bölgenin hava bilgisi, kimseyle ilişkilendirilmeden, en çok 30 dakika sunucu belleğinde tutulur. İznini Ayarlar > Hava ve konum ekranından istediğin zaman geri çekebilirsin.
+- **Konumun:** Yalnız izin verirsen ve yalnız günün havasını almak için kullanılır. Telefonun, konumu göndermeden önce en az 3 km²'lik bir alana, yani yaklaşık 2 km'ye yuvarlar; sunucu aynı yuvarlamayı yeniden yapar. Konumun veritabanına ve sunucu kayıtlarına yazılmaz, kimliğinle eşleştirilmez. Aynı bölgenin hava bilgisi, kimseyle ilişkilendirilmeden, en çok 30 dakika sunucu belleğinde tutulur. İznini Ayarlar > Hava ve konum ekranından istediğin zaman geri çekebilirsin. Konum iznini geri çekersen o andan itibaren konumuna göre hava bilgisi alınmaz. Önceden Giydiklerim'e kaydedilen kombinlerin hava bilgisi (konumun değil), o kayıt veya hesabın silinene kadar saklanır. Silinen veriler yedeklerden 7 gün içinde düşer; yedekleme arızasında bu süre uzayabilir.
 - **Kayıtlı şehrin:** Konum izni vermezsen hava için bir şehir seçebilirsin. Seçtiğin şehir kendi tercihin olduğu için hesabında saklanır ve sonraki seferlerde kullanılır. Ayarlar > Hava ve konum ekranından değiştirebilir veya silebilirsin.
 
 **Sözleşme ve rıza kayıtların**
@@ -85,7 +85,7 @@ Aşağıda işlediğimiz bütün kişisel veriler, amaçları ve saklama sürele
 
 **Şikayetler ve moderasyon kayıtları**
 
-- Şikayetler: şikayet nedeni ve açıklaması, şikayet edenle şikayet edilen arasındaki bağlantı. Şikayet edilen kişiye şikayet edenin kim olduğu hiçbir zaman gösterilmez. Süre: şikayet kaydı sonuçlandıktan sonra 1 yıl.
+- Şikayetler: şikayet nedeni, açıklaması ve tarihi, şikayet edenle şikayet edilen arasındaki bağlantı. Bir kullanıcı şikayet edilirse iki bilgi daha saklanır: o kişinin son 30 günde şikayet edene gönderdiği arkadaşlık isteği sayısı ve şikayet anında şikayet edene görünen paylaşımlarının bağlantısı (paylaşımların kopyası değil). Şikayet edilen kişiye şikayet edenin kim olduğu hiçbir zaman gösterilmez. Süre: bunların hepsi için şikayet kaydı sonuçlandıktan sonra 1 yıl. Bir paylaşım silinirse bağlantısı da silinir.
 - Moderasyon kayıtları: moderatörün yaptığı işlem ve hangi şikayet kaydını ne zaman açtığı. Kaldırılan içeriğin kendisi bu kayıtta tutulmaz. Süre: kayıt tarihinden itibaren 2 yıl; askı kaydı askı sürdükçe tutulur, 2 yıllık süre askı kaldırılınca veya hesap silinince başlar.
 - Amaç: topluluk kurallarını uygulamak, uygunsuz içeriği kaldırmak, itirazları ve tekrar eden ihlalleri değerlendirmek.
 
@@ -101,7 +101,7 @@ Aşağıda işlediğimiz bütün kişisel veriler, amaçları ve saklama sürele
 
 **Yükleyen kurulumun özeti**
 
-- Uygulama her kurulumda rastgele bir kurulum kimliği üretir ve telefonunda saklar. Kıyafet fotoğrafı yüklediğinde bu kimliğin geri çevrilemeyen özeti parçaya yazılır; kimliğin kendisi sunucuda saklanmaz.
+- Uygulama her kurulumda rastgele bir kurulum kimliği üretir ve telefonunda saklar. iPhone'da önceki kurulumdan kalan kimlik, uygulamayı yeniden kurduğunda ilk açılışta silinir ve yenisi üretilir. Kıyafet fotoğrafı yüklediğinde bu kimliğin geri çevrilemeyen özeti parçaya yazılır; kimliğin kendisi sunucuda saklanmaz.
 - Amaç: fotoğrafın arka plan temizlemesini yalnız fotoğrafı yükleyen telefonun bitirebilmesi.
 - Süre: temizleme bitince veya parça yüklenemeyince silinir, en çok yaklaşık 7 gün. Hesabını silersen parçayla birlikte silinir.
 - Bu özet hesabına bağlıdır ve bu süre içinde hangi parçaların aynı telefondan yüklendiğini gösterebilir. Bu yüzden onu da kişisel veri olarak sayıyor ve burada yazıyoruz. Sunucu kayıtlarına, uygulamaya dönen yanıtlara ve hata kayıtlarına yazılmaz.
@@ -139,14 +139,14 @@ E-posta adresini yalnız aşağıdaki e-postalar için kullanırız. Pazarlama e
 - Moderatörlere "Bekleyen şikayet var" uyarısı (24 saatlik süresi dolmak üzere kayıt varsa bu da belirtilir): yalnız moderatör ve uygulama sahibine gider; şikayetin içeriği e-postada yer almaz.
 - Uygulama sahibine sunucu işletim uyarıları (ör. disk veya depolama kotası dolmak üzere).
 
-Bu e-postaların hepsi Brevo e-posta gönderim servisi üzerinden gider (aşağıda "Verilerini kimlere aktarıyoruz"). Sunucumuzdaki gönderim kuyruğunda e-posta adresin ve kod, e-posta gönderildikten (veya gönderilemedikten) sonra en çok 1 saat tutulur, sonra silinir.
+Bu e-postaların hepsi Brevo e-posta gönderim servisi üzerinden gider (aşağıda "Verilerini kimlere aktarıyoruz"). Sunucumuzdaki gönderim kuyruğunda e-posta adresin ve kod, e-posta gönderildikten (veya gönderilemedikten) sonra en çok 1 saat tutulur, sonra silinir. Uyarı e-postalarının kaydında adresin ve kod yoktur, yalnız hesap kimliğin bulunur; bu kayıt, e-posta gönderildikten (veya gönderilemedikten) sonra en çok yaklaşık 24 saat tutulur.
 
 ## Verilerini kimler görebilir
 
 - **Sen:** gardırobunu, Giydiklerim'i, tercihlerini ve hesap bilgilerini yalnız sen görürsün.
-- **Arkadaşların:** paylaşımlarını, paylaşımdaki parça görsellerini, beğenilerini, kullanıcı adını ve görünen adını görür. Arkadaşlıktan çıkınca, engelleme olunca veya paylaşım gizlenince erişimleri hemen kalkar.
-- **Diğer kullanıcılar:** kullanıcı adını en az 3 karakteriyle arayan biri, sonuçta yalnız kullanıcı adını ve görünen adını görür; arkadaşın değilse hiçbir fotoğrafını göremez. Engellediğin kişi seni aramada göremez.
-- **Moderatörler:** Uygulama sahibi ve onun seçtiği en çok 2 moderatör, yalnız bir şikayet kaydı açıkken o kaydın kapsamındaki içeriği görebilir: şikayet edilen paylaşımın fotoğrafı, açıklaması ve parça görselleri; kullanıcı şikayetinde şikayet edilen kişinin kullanıcı adı, görünen adı, şikayet anında şikayet edene görünen paylaşımları ve son 30 günde şikayet edene gönderdiği arkadaşlık isteği sayısı. Moderatörler gardırobunu, Giydiklerim'i ve şikayet kapsamı dışındaki paylaşımlarını göremez. Şikayet edenin kimliği moderatörlere de gösterilmez. Moderatörün bir kaydı her açışı kaydedilir; kayıt sonuçlanınca erişimi kalkar. Moderatörlerin e-posta adresi şikayet uyarıları için de kullanılır.
+- **Arkadaşların:** paylaşımlarını (fotoğraf, açıklama, seçtiğin aktivite ve o günün havası: en yüksek sıcaklık ve yağış bilgisi ya da elle seçtiğin mevsim), paylaşımdaki parça görsellerini, beğenilerini, kullanıcı adını ve görünen adını görür. Hava bilgisiyle birlikte konumun veya kayıtlı şehrin gösterilmez. Arkadaşlıktan çıkınca, engelleme olunca veya paylaşım gizlenince erişimleri hemen kalkar.
+- **Diğer kullanıcılar:** kullanıcı adını en az 3 karakteriyle arayan biri, sonuçta yalnız kullanıcı adını ve görünen adını görür; arkadaşın değilse hiçbir fotoğrafını göremez. Bir paylaşımı beğenirsen kullanıcı adın ve görünen adın, o paylaşımı görebilen herkese görünür: paylaşan kişiye ve seninle arkadaş olmasalar da onun diğer arkadaşlarına. Engellediğin kişi seni aramada ve beğenenler listesinde göremez.
+- **Moderatörler:** Uygulama sahibi ve onun seçtiği en çok 2 moderatör, yalnız bir şikayet kaydı açıkken o kaydın kapsamındaki içeriği görebilir: şikayetin nedeni, şikayet edenin yazdığı açıklama ve şikayet tarihi; şikayet edilen kişinin kullanıcı adı; şikayet edilen paylaşımın fotoğrafı, açıklaması ve parça görselleri; kullanıcı şikayetinde ayrıca şikayet edilen kişinin görünen adı, şikayet anında şikayet edene görünen paylaşımları ve son 30 günde şikayet edene gönderdiği arkadaşlık isteği sayısı. Moderatörler gardırobunu, Giydiklerim'i ve şikayet kapsamı dışındaki paylaşımlarını göremez. Şikayet edenin kimliği moderatörlere de gösterilmez. Moderatörün bir kaydı her açışı kaydedilir; kayıt sonuçlanınca erişimi kalkar. Bundan ayrı olarak, bir hesap askıdaysa moderatörler askı sürdükçe o hesabın kullanıcı adını, görünen adını, askı tarihini ve hesabı askıya alanın kullanıcı adını görür. Moderatörlerin e-posta adresi şikayet uyarıları için de kullanılır.
 
 ## Verilerini kimlere aktarıyoruz
 
@@ -178,15 +178,28 @@ Verilerini KVKK'nın 5. maddesindeki şu sebeplere dayanarak işleriz:
 
 ## Telefonunda kalan veriler
 
-Bazı veriler yalnız telefonunda tutulur ve sunucumuza gitmez:
+Uygulama şunları telefonunda da tutar:
 
-- Uygulamanın bağlantısız açılabilmesi için tutulan kopyalar: hesap bilgilerin (e-posta adresin, kullanıcı adın, görünen adın, tercihlerin ve konum rızası durumun), gardırobun (liste ve parça bilgileri), Giydiklerim, Beğendiğim kombinler, kendi paylaşımların, arkadaş listesi, arkadaş profilleri ve paylaşımları, gelen arkadaşlık istekleri, akış ve paylaşım bilgileri (açıklama, beğenenler). Bu kopyalar en çok 7 gün tutulur. Hava ve kombin önerileri, bildirimler, arama sonuçları, engellediklerin listesi ve şikayet içerikleri telefonunun diskine yazılmaz. Kendi gardırobunun ve paylaşımlarının küçük görselleri de telefonunda tutulur; arkadaşlarının paylaşım fotoğrafları telefonunun diskine yazılmaz.
+- Uygulamanın bağlantısız açılabilmesi için tutulan kopyalar: hesap bilgilerin (e-posta adresin, kullanıcı adın, görünen adın, tercihlerin ve konum rızası durumun), gardırobun (liste ve parça bilgileri), Giydiklerim (aktivite ve o günün havası dahil), Beğendiğim kombinler, kendi paylaşımların, arkadaş listesi, arkadaş profilleri ve paylaşımları, gelen arkadaşlık istekleri, akış ve paylaşım bilgileri (açıklama, aktivite, o günün havası, beğenenler). Bu kopyalar sunucudan son alındıktan sonra en çok 7 gün kullanılır; süresi dolan kopya uygulama açıldığında veya uygulama açıkken yapılan bir sonraki kayıtta silinir. Uygulamayı hiç açmazsan telefonunda kalır. Kombin ekranındaki güncel hava bilgisi ve kombin önerileri, bildirimler, arama sonuçları, engellediklerin listesi ve şikayet içerikleri telefonunun diskine yazılmaz.
+- Kendi gardırobunun ve paylaşımlarının görselleri (küçük ve büyük boy). Bunlar 7 günlük süreye girmez; aşağıda yazan durumlarda silinir. Sildiğin bir parçanın veya paylaşımın görseli de o zamana kadar telefonunda kalabilir. Arkadaşlarının paylaşım fotoğrafları telefonunun diskine yazılmaz.
 - Oturum anahtarın, telefonunun güvenli deposunda.
-- Gönderilmeyi bekleyen yükleme ve paylaşımların kopyaları.
+- Kayıttan sonra e-postanı doğrulamanı beklerken e-posta adresin ve doğrulama isteğinin kimliği, telefonunun güvenli deposunda. Şifren burada tutulmaz. E-postanı doğrulayınca veya giriş yapınca silinir. En çok 24 saat kullanılır; süresi dolan kayıt uygulama açıldığında silinir.
+- Bitmemiş (gönderilmeyi bekleyen, gönderilemeyen veya sunucumuzda işlenen) yükleme ve paylaşımların kopyaları (paylaşımda fotoğraf, açıklama, aktivite ve o günün havası).
 - Arka plan temizleme modeli ve temizleme sürerken fotoğrafın kopyası. Temizleme telefonunda yapılır; sonuç yalnız sunucumuza gönderilir.
 - Kurulum kimliği (yukarıda "Yükleyen kurulumun özeti").
 
-Çıkış yaptığında ve hesabını sildiğinde bu kopyalar, önbellek, yükleme kuyruğu ve paylaşım kuyruğu telefonundan silinir.
+Uygulamadan çıkış yaptığında ve hesabını uygulamadan sildiğinde bağlantısız kullanım için tutulan kopyalar, görseller, oturum anahtarın, bekleyen doğrulama bilgisi, yükleme kuyruğu ve paylaşım kuyruğu telefonundan silinir. Oturumun açıkken hesabını uygulamadan silerken bağlantı koparsa ve sonuç öğrenilemezse, uygulama oturumun kapandığını öğrendiği an bunların hepsini, bekleyen yükleme ve paylaşımlar dahil, siler. Kurulum kimliği silinmez, telefonunda kalır.
+
+Telefonda açık oturum yokken askı ekranındaki "Çıkış" bekleyen yükleme ve paylaşımları silmez. Oturum yokken hesabını uygulamadan silerken bağlantı koparsa ve sonuç öğrenilemezse bekleyenler yine telefonda kalır. İki durumda da aşağıdaki en çok 7 günlük süre geçerlidir. Oturum yokken uygulamadan yapılan hesap silme tamamlanırsa o telefonda bekleyen bütün yükleme ve paylaşımlar, başka bir hesaba ait olsalar da, hemen silinir.
+
+Oturumun başka bir nedenle kapanabilir: süresi dolar, şifreni sıfırlarsın veya başka bir telefondan değiştirirsin, hesabın askıya alınır ya da hesabını web'den veya başka bir telefondan silersin. Bu durumlarda:
+
+- Uygulama oturumun kapandığını öğrendiği an oturum anahtarını, bağlantısız kullanım için tutulan kopyaları, görselleri ve henüz yükleme sırasına girmemiş fotoğraf seçimlerinin kopyalarını telefonundan siler. Bunu ancak açıldığında ve internete bağlandığında öğrenebilir; o zamana kadar bu veriler telefonunda kalır.
+- Bitmemiş yüklemelerin ve paylaşımların, fotoğraf kopyalarıyla birlikte, en çok 7 gün bekler. Sunucumuzun işlemekte olduğu veya telefonunda arka planı temizlenen fotoğrafların kopyaları da buna dahildir. Yanlarında kime ait olduklarını gösteren hesap kimliğin ve oturumun kapandığı zaman tutulur. Süre, uygulamanın oturumun kapandığını öğrendiği anda başlar.
+- Bu sürede aynı hesapla giriş yaparsan kalanları göndermeyi sürdürebilirsin; başka bir hesapla giriş yapılırsa bekleyenler hemen silinir. 24 saatlik paylaşım süresi dolarsa veya telefonunun saati geri alınırsa bekleyenler 7 günden önce de silinebilir.
+- 7 gün dolunca bekleyenler, uygulamayı bir sonraki açışında silinir. Uygulamayı hiç açmazsan telefonunda kalır.
+
+iPhone'da uygulamayı kaldırsan da güvenli depodaki kayıtlar (ör. oturum anahtarın, bekleyen doğrulama bilgisi ve kurulum kimliği) telefonunda kalabilir. Uygulamayı yeniden kurarsan bu kayıtlar ilk açılışta kullanılmadan silinir ve yeniden giriş yapman gerekir.
 
 ## Hesabını ve verilerini silme
 
@@ -203,9 +216,10 @@ Silmeden sonra yalnız şunlar kalır:
 - Moderatörsen, yaptığın moderasyon işlemlerinin kayıtlarında kullanıcı adın bu kayıtların yukarıdaki saklama süresi dolana kadar kalır. Hâlâ süren askı kayıtlarında ise adın silme anında kaldırılır; bu kayıtlarda "silinmiş moderatör" görünür.
 - Hakkındaki şikayet kayıtları kilitli kullanıcı adıyla kalır ve yukarıdaki saklama süresi dolunca silinir.
 - Hesabın askıdayken silinirse aynı e-postayla 1 yıl yeni hesap açılamaz (engel listesi).
+- Silmeden kısa süre önce başlamış bir sunucu işinin (ör. sildiğin bir fotoğrafın işlenmesi veya hesabınla ilgili bir uyarı e-postası) kaydında hesap kimliğin, iş bittikten sonra en çok yaklaşık 24 saat kalabilir. Sunucumuzun arka plan işleri durursa bu kaydın ve fotoğraf dosyalarının silinmesi gecikebilir (yukarıda "Hangi verileri, neden ve ne kadar süre işliyoruz"). Bu kayıtta adın, e-posta adresin ve fotoğrafın yoktur. Amaç: işi tamamlamak ve sunucuyu aksatan yüklemeleri sınırlamak.
 - Silinen veriler yedeklerden 7 gün içinde düşer; yedekleme arızasında bu süre uzayabilir.
 
-Hesabını silmeden de tek tek silebileceklerin: gardırop parçaları, paylaşımlar, Giydiklerim kayıtları, kayıtlı şehir ve konum rızası (Ayarlar > Hava ve konum).
+Hesabını silmeden de tek tek silebileceklerin veya kaldırabileceklerin: gardırop parçaları, paylaşımlar, beğenilerin, "Beğendiğim kombinler" listendeki kombinler, önerilere verdiğin geri bildirimler (öneri ekranında aynı düğmeye yeniden basarak), arkadaşlıkların, engellediğin kişiler, kayıtlı şehir ve konum rızası (Ayarlar > Hava ve konum). Giydiklerim kayıtları tek tek silinemez; bir kayıt, içindeki son parçayı da gardırobundan sildiğinde veya hesabını sildiğinde silinir.
 
 ## Hakların
 

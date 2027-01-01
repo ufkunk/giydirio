@@ -13,6 +13,7 @@ import {
 import { failCleanup, failItem, failShare, type TransitionDeps } from '../wardrobe/transitions.ts';
 import type { JobQueue } from './enqueue.ts';
 import { JOBS } from './queues.ts';
+import type { OnRecordError } from './registry.ts';
 
 export interface MediaSweepDeps extends TransitionDeps {
   storage: MediaStorage;
@@ -22,15 +23,21 @@ export interface MediaSweepDeps extends TransitionDeps {
 /**
  * Kayıt başına yalıtım (Kugisaki K5 K-1): bir kaydın hatası (kilit zaman aşımı, `40P01`, disk) yalnız
  * o kaydı geri alır, öbürleri süpürülür; kayıt sonraki saatte yeniden adaydır. Hata sayısı döner,
- * `cleanup.hourly` adımı başarısız sayar (iş sonunda hata atılır). Kimlik loglanmaz.
+ * `cleanup.hourly` adımı başarısız sayar (iş sonunda hata atılır) ve `onError`'a gelen hatanın türünü
+ * loglar. Kimlik loglanmaz.
  */
-async function eachRecord<T>(rows: readonly T[], fn: (row: T) => Promise<void>): Promise<number> {
+async function eachRecord<T>(
+  rows: readonly T[],
+  onError: OnRecordError | undefined,
+  fn: (row: T) => Promise<void>,
+): Promise<number> {
   let errors = 0;
   for (const row of rows) {
     try {
       await fn(row);
-    } catch {
+    } catch (err) {
       errors++;
+      onError?.(err);
     }
   }
   return errors;
@@ -43,6 +50,7 @@ async function eachRecord<T>(rows: readonly T[], fn: (row: T) => Promise<void>):
 export async function sweepProcessingItems(
   deps: TransitionDeps,
   now: Date,
+  onError?: OnRecordError,
 ): Promise<{ items: number; errors: number }> {
   const createdBefore = new Date(now.getTime() - STALE_PROCESSING_MS);
   const attemptBefore = new Date(now.getTime() - SWEEP_ATTEMPT_AGE_MS);
@@ -52,7 +60,7 @@ export async function sweepProcessingItems(
        AND (attempt_started_at IS NULL OR attempt_started_at < ${attemptBefore})
      ORDER BY id`;
   let items = 0;
-  const errors = await eachRecord(candidates, async ({ id }) => {
+  const errors = await eachRecord(candidates, onError, async ({ id }) => {
     if (await failItem(deps, id, 'sweep', 0)) items++;
   });
   return { items, errors };
@@ -62,6 +70,7 @@ export async function sweepProcessingItems(
 export async function sweepProcessingShares(
   deps: TransitionDeps,
   now: Date,
+  onError?: OnRecordError,
 ): Promise<{ shares: number; errors: number }> {
   const createdBefore = new Date(now.getTime() - STALE_PROCESSING_MS);
   const attemptBefore = new Date(now.getTime() - SWEEP_ATTEMPT_AGE_MS);
@@ -71,7 +80,7 @@ export async function sweepProcessingShares(
        AND (attempt_started_at IS NULL OR attempt_started_at < ${attemptBefore})
      ORDER BY id`;
   let shares = 0;
-  const errors = await eachRecord(candidates, async ({ id }) => {
+  const errors = await eachRecord(candidates, onError, async ({ id }) => {
     if (await failShare(deps, id, 'sweep', 0)) shares++;
   });
   return { shares, errors };
@@ -96,6 +105,7 @@ async function requeueCutout(deps: MediaSweepDeps, itemId: string): Promise<void
 export async function sweepStaleCutouts(
   deps: MediaSweepDeps,
   now: Date,
+  onError?: OnRecordError,
 ): Promise<{ failed: number; requeued: number; errors: number }> {
   const before = new Date(now.getTime() - CUTOUT_STALE_ATTEMPT_MS);
   const candidates = await deps.prisma.$queryRaw<{ id: string; k: number; started: boolean }[]>`
@@ -109,7 +119,7 @@ export async function sweepStaleCutouts(
      ORDER BY wi.id`;
   let failed = 0;
   let requeued = 0;
-  const errors = await eachRecord(candidates, async ({ id, k, started }) => {
+  const errors = await eachRecord(candidates, onError, async ({ id, k, started }) => {
     if (started && k >= 2) {
       if (await failCleanup(deps, id, 'sweepCrash', { attemptStartedBefore: before })) failed++;
     } else {
@@ -127,6 +137,7 @@ export async function sweepStaleCutouts(
 export async function sweepCleanupTimeouts(
   deps: TransitionDeps,
   now: Date,
+  onError?: OnRecordError,
 ): Promise<{ timedOut: number; errors: number }> {
   const readyBefore = new Date(now.getTime() - CLEANUP_TIMEOUT_MS);
   const idleSince = new Date(now.getTime() - SWEEP_ATTEMPT_AGE_MS);
@@ -136,7 +147,7 @@ export async function sweepCleanupTimeouts(
        AND (wi.cutout_attempt_started_at IS NULL OR wi.cutout_attempt_started_at < ${idleSince})
      ORDER BY wi.id`;
   let timedOut = 0;
-  const errors = await eachRecord(candidates, async ({ id }) => {
+  const errors = await eachRecord(candidates, onError, async ({ id }) => {
     if (await failCleanup(deps, id, 'timeout', { noAttemptSince: idleSince })) timedOut++;
   });
   return { timedOut, errors };
@@ -146,10 +157,13 @@ export async function sweepCleanupTimeouts(
 export async function sweepScratchFiles(
   deps: MediaSweepDeps,
   now: Date,
-): Promise<{ files: number }> {
+): Promise<{ files: number; failures: Record<string, number> }> {
   const rows = await deps.prisma.$queryRaw<{ upload_key: string }[]>`
     SELECT upload_key FROM media_files WHERE upload_key IS NOT NULL`;
   const keep = new Set(rows.map((row) => row.upload_key));
-  const files = await deps.storage.sweepScratch(new Date(now.getTime() - SCRATCH_MAX_AGE_MS), keep);
-  return { files };
+  const { removed, failures } = await deps.storage.sweepScratch(
+    new Date(now.getTime() - SCRATCH_MAX_AGE_MS),
+    keep,
+  );
+  return { files: removed, failures };
 }

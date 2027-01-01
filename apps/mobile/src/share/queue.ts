@@ -10,14 +10,16 @@ import { useSyncExternalStore } from 'react';
 import { AppState } from 'react-native';
 import { isDeletionPausingQueues, subscribeDeletionPause } from '../account/deletion.ts';
 import { appQueryClient, queryPersister } from '../query/queryClient.ts';
+import { subscribeLegalAccepted } from '../session/legalAccepted.ts';
 import { getSessionState, subscribeSession } from '../session/session.ts';
-import { registerUserDataCleaner } from '../session/userData.ts';
+import { onCacheOwnerRestored, registerUserDataCleaner } from '../session/userData.ts';
+import type { QueueReadState } from '../upload/types.ts';
 import { WEAR_KEYS } from '../wear/api.ts';
 import { SHARE_KEYS, fetchShare, postShare } from './api.ts';
 import { registerShareBridge, type ShareBridge } from './bridge.ts';
 import { clearShareDraft, setShareDraft } from './draft.ts';
 import { ShareEngine } from './engine.ts';
-import { deleteAllShareFiles, listShareFiles } from './photo.ts';
+import { deleteAllShareFiles, listShareFiles, locateShareFile } from './photo.ts';
 import type { ShareQueueData } from './types.ts';
 
 export const shareQueue = new ShareEngine({
@@ -38,6 +40,7 @@ export const shareQueue = new ShareEngine({
     });
   },
   fetchShare: (id) => fetchShare(id),
+  locateFile: locateShareFile,
   fileExists: (uri) => new File(uri).exists,
   deleteFile: (uri) => {
     const file = new File(uri);
@@ -52,11 +55,19 @@ export const shareQueue = new ShareEngine({
   },
 });
 
-// Çıkış, hesap silme ve 401 sonrası farklı kullanıcı girişi: kuyruk ve yerel fotoğraflar silinir.
-registerUserDataCleaner(async () => {
-  clearShareDraft();
-  await shareQueue.clear();
-});
+// Oturum `401` ile düşünce kuyruk kalır, yalnız ona ait olmayan dosyalar silinir (S-300).
+registerUserDataCleaner(
+  async () => {
+    clearShareDraft();
+    await shareQueue.clear();
+  },
+  // Açılışta sahibi okunamadığı için yüklenmemiş kuyruk, aynı kişi girince yüklenir.
+  async (owner) => {
+    clearShareDraft();
+    if (owner !== null && !shareQueue.isLoaded()) await shareQueue.load(owner);
+    else shareQueue.pruneFiles();
+  },
+);
 
 /** Köprü: P-10 "Paylaş" → P-11; P-31 / K-04 "Tekrar dene" → kuyruk. */
 export const shareBridge: ShareBridge = {
@@ -90,9 +101,13 @@ export function connectShareQueue(): () => void {
   const offDeletion = subscribeDeletionPause(() => {
     if (!isDeletionPausingQueues()) shareQueue.resume();
   });
+  const offLegal = subscribeLegalAccepted(() => shareQueue.resume());
+  const offOwner = onCacheOwnerRestored(() => shareQueue.resume());
   syncBridge();
   shareQueue.resume();
   return () => {
+    offLegal();
+    offOwner();
     offDeletion();
     offOnline();
     appState.remove();
@@ -103,4 +118,12 @@ export function connectShareQueue(): () => void {
 
 export function useShareQueue(): ShareQueueData {
   return useSyncExternalStore(shareQueue.subscribe, shareQueue.getSnapshot, shareQueue.getSnapshot);
+}
+
+export function useShareReadState(): QueueReadState {
+  return useSyncExternalStore(
+    shareQueue.subscribe,
+    shareQueue.getReadState,
+    shareQueue.getReadState,
+  );
 }

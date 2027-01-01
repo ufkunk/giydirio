@@ -3,12 +3,17 @@
 // eksik dosya sayımı, sahipsiz dosya süpürmesi).
 import { utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '../src/db.ts';
+import { MemoryEmailSender } from '../src/email/sender.ts';
 import { DAILY_CHUNK, runCleanupDaily } from '../src/jobs/cleanup-daily.ts';
+import { handleEmailAlert } from '../src/jobs/email.ts';
+import { MemoryJobQueue } from '../src/jobs/enqueue.ts';
 import {
+  ORPHAN_BRAKE_ALERT,
   ORPHAN_MAX_RATIO,
   orphanBrakeReason,
+  orphanPercent,
   runMediaReconcile,
 } from '../src/jobs/media-reconcile.ts';
 import { JOBS } from '../src/jobs/queues.ts';
@@ -48,6 +53,14 @@ describe('media.reconcile emniyet freni (birim)', () => {
     expect(at(1, 19)).toBe('ORPHAN_RATIO');
     expect(at(0, 0, true)).toBeNull();
     expect(at(0, 5, true)).toBe('MEDIA_FILES_EMPTY');
+  });
+
+  it('uyarının sayısı: satırsız dosya yüzdesi; boş tabloda 100, boş diskte 0', () => {
+    const at = (orphanFiles: number, diskFiles: number, mediaFilesEmpty = false) =>
+      orphanPercent({ mediaFilesEmpty, diskFiles, orphanFiles });
+    expect(at(1, 3)).toBe(33.33);
+    expect(at(0, 5, true)).toBe(100);
+    expect(at(0, 0, true)).toBe(0);
   });
 });
 
@@ -292,8 +305,8 @@ describeDb('zamanlı işler (Postgres, K8)', () => {
       };
     }
 
-    const reconcile = (log: JobLogger = silentLog) =>
-      runMediaReconcile({ prisma, storage, clock: { now: () => new Date() }, log });
+    const reconcile = (log: JobLogger = silentLog, jobs = new MemoryJobQueue()) =>
+      runMediaReconcile({ prisma, storage, clock: { now: () => new Date() }, log, jobs });
 
     it('sayaç düzeltilir, eksik dosya sayılır, 24 saatten eski sahipsiz dosya silinir; 2 günlük canlı dosya kalır', async () => {
       const media = await liveItem();
@@ -378,6 +391,212 @@ describeDb('zamanlı işler (Postgres, K8)', () => {
       expect(warns.map((w) => w.obj)).toContainEqual(
         expect.objectContaining({ reason: 'MEDIA_FILES_EMPTY', diskFiles: 103, orphanFiles: 3 }),
       );
+      // Sahip yok: olay panele yazılır, e-posta işi eklenmez; oran dosya yaşından bağımsız 100.
+      const events = await prisma.opsAlertEvent.findMany();
+      expect(events.map((e) => [e.alertKey, Number(e.value), e.ownerEmailSentAt])).toEqual([
+        [ORPHAN_BRAKE_ALERT, 100, null],
+      ]);
+    });
+
+    describe('A34: fren uyarısı', () => {
+      const orphanKeys = ['a'.repeat(32), 'c'.repeat(32)];
+      const orphanFiles = () => orphanKeys.map((k) => variantFile(k, '320'));
+
+      async function makeOwner() {
+        const owner = await registerAndVerify(h);
+        return prisma.user.update({ where: { id: owner.userId }, data: { role: 'OWNER' } });
+      }
+      async function writeOrphans() {
+        for (const f of orphanFiles()) {
+          await writeFile(f, 'x');
+          await utimes(f, twoDaysAgo(), twoDaysAgo());
+        }
+      }
+      /** 2 canlı + 2 sahipsiz dosya: oran %50, fren tutar. */
+      async function engageBrake() {
+        await liveItem();
+        await writeOrphans();
+      }
+
+      it('sahibe bir kez gider, fren sürdükçe yinelenmez, bırakıp yeniden tutunca yine gider', async () => {
+        const owner = await makeOwner();
+        await engageBrake();
+        const jobs = new MemoryJobQueue();
+        await reconcile(silentLog, jobs);
+        const alert = {
+          userId: owner.id,
+          kind: 'OPS_ALERT',
+          alertKey: ORPHAN_BRAKE_ALERT,
+          value: 50,
+          urgent: false,
+        };
+        expect(jobs.of(JOBS.emailAlert)).toEqual([alert]);
+        await reconcile(silentLog, jobs);
+        await reconcile(silentLog, jobs);
+        expect(jobs.of(JOBS.emailAlert)).toHaveLength(1);
+        expect(await prisma.opsAlertEvent.count()).toBe(1);
+
+        for (const f of orphanFiles()) await storage.remove(f);
+        expect((await reconcile(silentLog, jobs)).orphanBrake).toBeNull();
+        expect(jobs.of(JOBS.emailAlert)).toHaveLength(1);
+        await writeOrphans();
+        await reconcile(silentLog, jobs);
+        expect(jobs.of(JOBS.emailAlert)).toEqual([alert, alert]);
+        expect(await prisma.opsAlertEvent.count()).toBe(2);
+      });
+
+      it('fren tutmazsa olay ve e-posta yok', async () => {
+        await makeOwner();
+        await liveItem();
+        const jobs = new MemoryJobQueue();
+        expect((await reconcile(silentLog, jobs)).orphanBrake).toBeNull();
+        expect(jobs.jobs).toEqual([]);
+        expect(await prisma.opsAlertEvent.count()).toBe(0);
+      });
+
+      it('e-postada yalnız sayı var: dosya anahtarı, yol, kullanıcı adı, kimlik ve adres yok', async () => {
+        const owner = await makeOwner();
+        await engageBrake();
+        const jobs = new MemoryJobQueue();
+        await reconcile(silentLog, jobs);
+        const sender = new MemoryEmailSender();
+        const deps = { prisma, clock: h.clock, log: silentLog, sender, config: TEST_CONFIG };
+        expect(await handleEmailAlert(deps, jobs.of(JOBS.emailAlert)[0]!)).toBe('sent');
+        const mail = sender.sent[0]!;
+        expect(mail.to).toBe(owner.email);
+        expect(mail.text).toContain('hiçbir dosyayı silmedi');
+        expect(mail.text).toContain('Ölçülen değer: 50\n');
+        const content = `${mail.subject}\n${mail.text}`.toLowerCase();
+        const files = await prisma.mediaFile.findMany();
+        const users = await prisma.user.findMany();
+        const secrets = [
+          ...orphanKeys,
+          ...files.flatMap((f) => [f.id, f.storageKey]),
+          ...users.flatMap((u) => [u.id, u.email, u.usernameKey]),
+          storage.root,
+        ];
+        for (const s of secrets) expect(content).not.toContain(s.toLowerCase());
+        expect(content).not.toMatch(/@|[0-9a-f]{32}|\.webp|items\//);
+      });
+
+      it('e-posta işi eklenemezse iş hata verir, olay yazılmaz; yeniden deneme uyarıyı gönderir', async () => {
+        await makeOwner();
+        await engageBrake();
+        const jobs = new MemoryJobQueue();
+        jobs.failNextTxEnqueue = new Error('kuyruk');
+        await expect(reconcile(silentLog, jobs)).rejects.toThrow('kuyruk');
+        expect(await prisma.opsAlertEvent.count()).toBe(0);
+        await reconcile(silentLog, jobs);
+        expect(jobs.of(JOBS.emailAlert)).toHaveLength(1);
+        expect(await prisma.opsAlertEvent.count()).toBe(1);
+        for (const f of orphanFiles()) expect(await storage.exists(f)).toBe(true);
+      });
+
+      it('K-1: silme hatası uyarının yeniden kurulmasını ve öbür dosyaları engellemez; yol sızmaz', async () => {
+        await makeOwner();
+        await engageBrake();
+        const jobs = new MemoryJobQueue();
+        await reconcile(silentLog, jobs);
+        expect(await prisma.opsAlertEvent.count()).toBe(1);
+
+        // Oran düşer (2 / 64), iki sahipsizden biri silinemez.
+        await youngFiles(60);
+        const [blocked, removable] = orphanFiles() as [string, string];
+        const remove = storage.remove.bind(storage);
+        const spy = vi.spyOn(storage, 'remove').mockImplementation((file) =>
+          file === blocked
+            ? Promise.reject(
+                Object.assign(new Error(`EACCES: permission denied, unlink '${file}'`), {
+                  code: 'EACCES',
+                }),
+              )
+            : remove(file),
+        );
+        const logged: object[] = [];
+        const push = (obj: object, msg: string) => void logged.push({ ...obj, msg });
+        const err = await reconcile({ info: push, warn: push, error: push }, jobs).catch(
+          (e: unknown) => e,
+        );
+        spy.mockRestore();
+        expect((err as Error).message).toBe('media.reconcile: 1 sahipsiz dosya silinemedi');
+        expect((err as Error).cause).toBeUndefined();
+        expect(await storage.exists(blocked)).toBe(true);
+        expect(await storage.exists(removable)).toBe(false);
+        expect(logged).toContainEqual(
+          expect.objectContaining({ reason: 'orphan_remove_failed', codes: { EACCES: 1 } }),
+        );
+        expect(logged).toContainEqual(
+          expect.objectContaining({ orphanFilesFound: 2, orphanFilesRemoved: 1 }),
+        );
+        for (const s of [...orphanKeys, '.webp', 'permission denied']) {
+          expect(JSON.stringify(logged)).not.toContain(s);
+        }
+        expect(await prisma.opsAlertEvent.count()).toBe(1);
+
+        // Fren yeniden tutar (1 / 3): ikinci olay ve e-posta.
+        for (let i = 0; i < 60; i++) await storage.remove(variantFile(hex(0x1000 + i), '320'));
+        expect((await reconcile(silentLog, jobs)).orphanBrake).toBe('ORPHAN_RATIO');
+        expect(await prisma.opsAlertEvent.count()).toBe(2);
+        expect(jobs.of(JOBS.emailAlert)).toHaveLength(2);
+      });
+
+      it('K-1: uyarı durumu yazılamazsa fren tutmasa da hiçbir dosya silinmez; yeniden deneme siler', async () => {
+        await engageBrake();
+        await youngFiles(60);
+        // İlk transaction kota sayacıdır, ikincisi uyarı yazımı.
+        let transactions = 0;
+        const failing = new Proxy(prisma, {
+          get(target, prop) {
+            if (prop === '$transaction' && ++transactions === 2) {
+              return () => Promise.reject(new Error('uyarı yazımı'));
+            }
+            const value: unknown = Reflect.get(target, prop, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+        const spy = vi.spyOn(storage, 'remove');
+        const clock = { now: () => new Date() };
+        const jobs = new MemoryJobQueue();
+        await expect(
+          runMediaReconcile({ prisma: failing, storage, clock, log: silentLog, jobs }),
+        ).rejects.toThrow('uyarı yazımı');
+        expect(transactions).toBe(2);
+        expect(spy).not.toHaveBeenCalled();
+        for (const f of orphanFiles()) expect(await storage.exists(f)).toBe(true);
+
+        expect((await reconcile(silentLog, jobs)).orphanFilesRemoved).toBe(2);
+        for (const f of orphanFiles()) expect(await storage.exists(f)).toBe(false);
+      });
+
+      it('K-3: iki eşzamanlı koşu tek olay ve tek e-posta üretir', async () => {
+        await makeOwner();
+        await liveItem();
+        // Durum satırı önceden var: ikinci koşuyu INSERT çakışması değil satır kilidi bekletir.
+        await reconcile();
+        expect(await prisma.opsAlertState.count()).toBe(1);
+        await writeOrphans();
+
+        // Olayı yazan koşu, öbürü durum satırının kilidinde bekleyene kadar commit etmez.
+        const jobs = new MemoryJobQueue();
+        const enqueue = jobs.enqueueInTx.bind(jobs);
+        const gate = vi.spyOn(jobs, 'enqueueInTx').mockImplementation(async (...args) => {
+          await vi.waitFor(
+            async () => {
+              const [row] = await prisma.$queryRaw<{ n: number }[]>`
+                SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+              expect(row!.n).toBeGreaterThan(0);
+            },
+            { timeout: 4_000 },
+          );
+          await enqueue(...args);
+        });
+        const results = await Promise.all([reconcile(silentLog, jobs), reconcile(silentLog, jobs)]);
+        expect(results.map((r) => r.orphanBrake)).toEqual(['ORPHAN_RATIO', 'ORPHAN_RATIO']);
+        expect(gate).toHaveBeenCalledTimes(1);
+        expect(jobs.of(JOBS.emailAlert)).toHaveLength(1);
+        expect(await prisma.opsAlertEvent.count()).toBe(1);
+      });
     });
   });
 });

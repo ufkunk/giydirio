@@ -9,7 +9,7 @@
 #
 # Kullanım (sunucuda, root; elle komutlar için `kdc` kısayolu docs/kombin/deploy.md "Komut kısayolu"):
 #   kdc ps
-#   kdc exec kombin-api node --conditions=kombin-dist dist/cli.js check
+#   kdc run --rm --no-deps -T kombin-api node --conditions=kombin-dist dist/cli.js check   # exec DEĞİL (api OOM)
 # KOMBIN_VERSION .env'de YAZILMAZ: yayın betiği verir ve /opt/kombin/release.env'e yazar (gizli değil).
 #
 # Ayrım (KOMBIN-NFR-06): Tomodachi'nin .env'i, volume'leri ve backend/edge ağları burada YOKTUR. Dış

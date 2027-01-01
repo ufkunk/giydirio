@@ -197,7 +197,7 @@ export function ShareStateBox({
 
 /**
  * Sonsuz listenin alt bilgisi: sonraki sayfa yüklenirken gösterge; sonraki sayfa alınamadıysa kısa
- * hata + "Tekrar dene" (`fetchNextPage`). Önceki sayfalar ekranda kalır.
+ * hata + "Tekrar dene" (query/useNextPage.ts). Önceki sayfalar ekranda kalır.
  */
 export function PageFooter({
   loading,

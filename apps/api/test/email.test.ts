@@ -14,10 +14,13 @@ import {
   loginFailuresAlertEmail,
   moderationAlertEmail,
   OPS_ALERT_TEXTS,
+  opsAlertEmail,
 } from '../src/email/templates.ts';
 import { ageAtLeast, isKnownTimeZone, todayIn } from '../src/auth/dates.ts';
 import { networkBlockKey } from '../src/auth/keys.ts';
+import { BOSS_MAINTENANCE_SEC, BOSS_SUPERVISE_SEC } from '../src/jobs/constants.ts';
 import { EMAIL_QUEUE_OPTIONS } from '../src/jobs/email.ts';
+import { ORPHAN_BRAKE_ALERT, ORPHAN_MAX_RATIO } from '../src/jobs/media-reconcile.ts';
 import { JOBS } from '../src/jobs/queues.ts';
 import { ensureQueue, QueuePolicyMismatch } from '../src/jobs/registry.ts';
 
@@ -149,6 +152,20 @@ describe('e-posta metinleri', () => {
     // Bütün e-posta metinlerinde kesme işareti düz `'` (tipografik ’ yok).
     expect(Object.values(OPS_ALERT_TEXTS).join('')).not.toContain('’');
   });
+
+  it('A34 K-2 orphan_brake: onaylı metnin tamamı; yüzdesi ORPHAN_MAX_RATIO ile aynı', () => {
+    // requirements "Onaylı arayüz metinleri (Y1j)", rev. 16.46.4.
+    const approved =
+      "Haftalık medya denetimi, medya dosyalarının %5'inden fazlasının veritabanında kaydı olmadığını buldu ve güvenlik için hiçbir dosyayı silmedi. Sunucu işçisi (worker) doğru veritabanına ve medya klasörüne bağlı mı, son geri yükleme tamamlandı mı, denetle. Ölçülen değer, kaydı olmayan dosyaların yüzdesidir.";
+    expect(opsAlertEmail('a@b.test', ORPHAN_BRAKE_ALERT, 33.33)).toEqual({
+      to: 'a@b.test',
+      subject: 'Giydirio: sunucu uyarısı',
+      text: `${approved}\n\nÖlçülen değer: 33.33\n\nAyrıntı panelde (GET /api/v1/ops/status).\n`,
+    });
+    const percents = [...OPS_ALERT_TEXTS[ORPHAN_BRAKE_ALERT]!.matchAll(/%(\d+(?:[.,]\d+)?)/g)];
+    expect(percents).toHaveLength(1);
+    expect(Number(percents[0]![1]!.replace(',', '.'))).toBeCloseTo(ORPHAN_MAX_RATIO * 100, 10);
+  });
 });
 
 describe('kuyruk ayarları (küçük 5)', () => {
@@ -174,9 +191,19 @@ describe('kuyruk ayarları (küçük 5)', () => {
       JOBS.emailCode,
       { ...EMAIL_QUEUE_OPTIONS[JOBS.emailCode] },
     ]);
-    expect(EMAIL_QUEUE_OPTIONS[JOBS.emailCode].retentionSeconds).toBe(3600);
-    expect(EMAIL_QUEUE_OPTIONS[JOBS.emailCode].deleteAfterSeconds).toBe(3600);
   });
+
+  it.each([JOBS.emailCode, JOBS.emailAccount] as const)(
+    'A29 Ö-1 %s: bekleyen ve biten iş, bakım gecikmesi dahil 1 saati aşmaz',
+    (name) => {
+      const { retentionSeconds, deleteAfterSeconds } = EMAIL_QUEUE_OPTIONS[name];
+      const maintenanceDelay = BOSS_MAINTENANCE_SEC + BOSS_SUPERVISE_SEC;
+      // 0, pg-boss'ta silmeyi kapatır.
+      expect(deleteAfterSeconds).toBeGreaterThan(0);
+      expect(deleteAfterSeconds + maintenanceDelay).toBeLessThan(3600);
+      expect(retentionSeconds + maintenanceDelay).toBeLessThan(3600);
+    },
+  );
 
   it('K5 K-4 ensureQueue: var olan kuyruğun policy/partition farkı açılışta hata, güncelleme yapılmaz', async () => {
     let existing: { name: string; policy?: string; partition?: boolean } = { name: 'q' };

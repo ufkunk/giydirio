@@ -33,9 +33,15 @@ export interface ChallengeResult {
   codeTtlSeconds: number;
 }
 
+/** Üretilen düz kod ve satırın `expires_at`'i (ISO 8601); olduğu gibi e-posta işinin verisine girer. */
+export interface IssuedCode {
+  code: string;
+  codeExpiresAt: string;
+}
+
 export interface CodeRequestOutcome extends ChallengeResult {
-  /** Gerçek kod üretildiyse düz kod (yalnız e-posta işine gider); aksi halde `null`. */
-  code: string | null;
+  /** Gerçek kod üretildiyse kod (yalnız e-posta işine gider); aksi halde `null`. */
+  issued: IssuedCode | null;
   /** İstek sınır kaynaklı kurala takıldı (1.11); bilgi e-postaları da gönderilmez. */
   limited: boolean;
 }
@@ -100,18 +106,19 @@ export async function requestCode(
     }
     const challengeId = newId();
     const code = userId ? newVerificationCode() : null;
+    const expiresAt = new Date(now.getTime() + ttl * SECOND_MS);
     const digest = code ? codeHmac(deps.config, challengeId, code) : randomDigest();
     await tx.$executeRaw`
       INSERT INTO verification_codes
         (challenge_id, user_id, is_decoy, purpose, target_email_hmac, code_hmac, requester_ip_hmac,
          attempt_count, expires_at, created_at)
       VALUES (${challengeId}::uuid, ${userId}::uuid, ${userId === null}, ${purpose}::"CodePurpose",
-              ${emailH}, ${digest}, ${ipH}, 0, ${new Date(now.getTime() + ttl * 1000)}, ${now})`;
+              ${emailH}, ${digest}, ${ipH}, 0, ${expiresAt}, ${now})`;
     return {
       challengeId,
       resendAvailableAt: new Date(now.getTime() + RESEND_MS),
       codeTtlSeconds: ttl,
-      code,
+      issued: code ? { code, codeExpiresAt: expiresAt.toISOString() } : null,
       limited: false,
     };
   };
@@ -123,7 +130,7 @@ export async function requestCode(
         challengeId: slot.challenge_id,
         resendAvailableAt: new Date(slot.created_at.getTime() + RESEND_MS),
         codeTtlSeconds: ttl,
-        code: null,
+        issued: null,
         limited: true,
       };
     }
@@ -137,7 +144,7 @@ export async function requestCode(
         challengeId: input.previousChallengeId,
         resendAvailableAt: new Date(slot.created_at.getTime() + RESEND_MS),
         codeTtlSeconds: ttl,
-        code: null,
+        issued: null,
         limited: true,
       };
     }
@@ -264,8 +271,11 @@ export type VerifyOutcome =
   | {
       ok: false;
       error: VerifyFailure;
-      /** Bu denemeyle IP 24 sa beklemeye girdi ve satır bir hesaba bağlıydı (bilgi e-postası). */
-      lockoutUserId: string | null;
+      /**
+       * Bu denemeyle IP 24 sa beklemeye girdi. `userId` satırın hesabıdır (bilgi e-postası), tuzakta
+       * `null`; çağıran iki durumda da aynı işi yapar (`readLockoutTarget`, `notifyCodeLockout`).
+       */
+      lockout: { userId: string | null } | null;
       /**
        * Deneme "yanlış kod" sayılır mı (`code_wrong_ip_hour`; 1.9). Sayaç çağıranda denetimden ÖNCE
        * ayrılır (`RateLimiter.reserve`); `false` ise çağıran yeri geri verir.
@@ -321,12 +331,12 @@ export async function verifyCode(
   const fail = (error: VerifyFailure): VerifyOutcome => ({
     ok: false,
     error,
-    lockoutUserId: null,
+    lockout: null,
     wrongAttempt: false,
   });
   // Bilinmeyen challenge IP'nin saatlik yanlış kod sayacına girer (rev. 1.9.2, Kugisaki K4 Ö-2/K-2;
   // deneme sayacı yoktur, satır yok). Tüketilmiş challenge'ı yalnız kodu doğru girmiş kişi bilir: sayılmaz.
-  if (!row) return { ok: false, error: 'INVALID_CODE', lockoutUserId: null, wrongAttempt: true };
+  if (!row) return { ok: false, error: 'INVALID_CODE', lockout: null, wrongAttempt: true };
   if (row.consumed_at !== null) return fail('INVALID_CODE');
   const [lock] = await tx.$queryRaw<{ blocked: boolean }[]>`
     SELECT EXISTS (SELECT 1 FROM code_ip_lockouts
@@ -365,7 +375,7 @@ export async function verifyCode(
      WHERE challenge_id = ${challengeId}::uuid
      RETURNING attempt_count`;
   if ((updated?.attempt_count ?? 0) < CODES.maxWrongAttempts) {
-    return { ok: false, error: 'INVALID_CODE', lockoutUserId: null, wrongAttempt: true };
+    return { ok: false, error: 'INVALID_CODE', lockout: null, wrongAttempt: true };
   }
   const [lockout] = await tx.$queryRaw<{ started: boolean }[]>`
     INSERT INTO code_ip_lockouts (target_email_hmac, requester_ip_hmac, consecutive_locked, blocked_until, updated_at)
@@ -381,7 +391,7 @@ export async function verifyCode(
   return {
     ok: false,
     error: 'CODE_LOCKED',
-    lockoutUserId: lockout?.started ? row.user_id : null,
+    lockout: lockout?.started ? { userId: row.user_id } : null,
     wrongAttempt: true,
   };
 }

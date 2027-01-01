@@ -15,7 +15,8 @@ import type { FastifyInstance } from 'fastify';
 import { countVisibleFriends } from '../auth/me.ts';
 import type { AppContext } from '../context.ts';
 import { Prisma, type Tx } from '../db.ts';
-import { ApiError, assertNoBody, parseOrThrow } from '../errors.ts';
+import { ApiError, assertNoBody, errorLogFields, parseOrThrow } from '../errors.ts';
+import { JOBS } from '../jobs/queues.ts';
 import { encodeTimeCursor } from '../lib/cursor.ts';
 import { withTx } from '../lib/tx.ts';
 import {
@@ -33,6 +34,8 @@ import {
 } from '../social/notifications.ts';
 import { handleShareUpload } from '../social/share-upload.ts';
 import { loadShare, shareSelectSql, toShares, type ShareRow } from '../social/shares.ts';
+import { countOnDelete } from '../wardrobe/deleted-crash.ts';
+import { crashClosure } from '../wardrobe/transitions.ts';
 import { pathId, sessionOf, timeCursorOf } from './social.ts';
 
 const CURSOR = { feed: 'a1', likes: 'k1', notifications: 'n1' } as const;
@@ -123,10 +126,13 @@ export async function shareRoutes(app: FastifyInstance, ctx: AppContext): Promis
     assertNoBody(request.body);
     const shareId = pathId(request, 'shareId');
     const now = ctx.clock.now();
-    await withTx(ctx.prisma, async (tx) => {
+    const braked = await withTx(ctx.prisma, async (tx) => {
       // Sıra `shares` → açık kayıt (şikayet ve "Paylaşımı kaldır" ile aynı; 4.7).
-      const [row] = await tx.$queryRaw<{ author_id: string }[]>`
-        SELECT s.author_id FROM shares s WHERE s.id = ${shareId}::uuid AND ${canSeeShareSql(userId)}
+      const [row] = await tx.$queryRaw<
+        { author_id: string; status: string; open_attempts: number }[]
+      >`
+        SELECT s.author_id, s.status::text AS status, s.open_attempts
+          FROM shares s WHERE s.id = ${shareId}::uuid AND ${canSeeShareSql(userId)}
          FOR UPDATE OF s`;
       if (!row) throw new ApiError('NOT_FOUND');
       if (row.author_id !== userId) throw new ApiError('FORBIDDEN');
@@ -139,9 +145,25 @@ export async function shareRoutes(app: FastifyInstance, ctx: AppContext): Promis
                content_deleted_at = CASE WHEN auto_hidden_at IS NULL THEN content_deleted_at
                                          ELSE ${now}::timestamptz END
          WHERE share_id = ${shareId}::uuid AND status = 'OPEN'`;
+      // Çökmüş kaydın silinmesi (8.8 ile aynı kural): sayaçlar medya cascade'inden önce.
+      const brake =
+        row.status === 'PROCESSING' &&
+        (await countOnDelete(ctx, tx, {
+          job: JOBS.shareProcess,
+          recordId: shareId,
+          ownerId: userId,
+          openAttempts: row.open_attempts,
+        }));
       // Fotoğraf, kopyalar, beğeniler, bildirimler cascade (medya satırları en son, trigger).
       await tx.$executeRaw`DELETE FROM shares WHERE id = ${shareId}::uuid`;
+      return brake;
     });
+    if (braked) {
+      // Yanıt kapatmayı beklemez; yarıda kalırsa kalanları deneme başı freni kapatır.
+      void crashClosure(ctx, userId).catch((err: unknown) =>
+        request.log.error({ err: errorLogFields(err) }, 'Toplu kapatma tamamlanamadı'),
+      );
+    }
     return reply.code(204).send();
   });
 

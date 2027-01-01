@@ -8,6 +8,7 @@ import {
   discardPickedAssets,
   legacyUploadDirectoryFor,
   listUploadFiles,
+  locateUploadFile,
   prepareSelection,
   uploadDirectory,
   uploadDirectoryFor,
@@ -114,6 +115,20 @@ describe('platforma göre kuyruk klasörü (Kugisaki 2. tur madde 2)', () => {
     const result = await prepareSelection([picked('g.jpg')]);
     expect(result.photos[0]?.fileUri.startsWith('file:///doc/kombin-uploads/')).toBe(true);
   });
+
+  it.each(['ios', 'android'] as const)(
+    '%s: kopya adından bulunur: önce bu platformun klasörü, sonra öbür klasör (A24)',
+    (os) => {
+      jest.replaceProperty(Platform, 'OS', os);
+      const current = `${uploadDirectoryFor(os).uri}/a.jpg`;
+      const legacy = `${legacyUploadDirectoryFor(os).uri}/a.jpg`;
+      expect(locateUploadFile('a.jpg')).toBe(current);
+      fileSet().add(legacy);
+      expect(locateUploadFile('a.jpg')).toBe(legacy);
+      fileSet().add(current);
+      expect(locateUploadFile('a.jpg')).toBe(current);
+    },
+  );
 
   it.each(['ios', 'android'] as const)(
     '%s: listeleme iki klasörü de verir, çıkış ikisini de boşaltır',

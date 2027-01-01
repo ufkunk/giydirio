@@ -5,7 +5,7 @@
 // yalnız işleme fonksiyonu test kancasıdır:
 //   - girdinin SHA-256'sı `SIGKILL_CRASH_SHA256` listesindeyse kayıt satırı yazılır ve süreç kendini
 //     `SIGKILL` ile öldürür (birden çok etiket verildiyse ve paylaşımlı kilitteyse önce komşunun
-//     işaret satırını iş süresinin dolmasından 2 sn öncesine kadar bekler; görürse ikisi birlikte ölür);
+//     işaret satırını bekler; satır hiç gelmezse ölmez, stderr'e yazıp çıkış kodu 3 ile çıkar);
 //   - değilse kayıt satırı (işaret) yazılır, 1,5 sn beklenir ve gerçek `processItemPhoto` çalışır.
 // Kayıt satırı (`SIGKILL_CALL_LOG`, eşzamanlı yazılır, ölümden önce diskte): `<spawn> <etiket> <aktif> <özel>`.
 //
@@ -13,10 +13,11 @@
 // SIGKILL_TAGS (`<sha256>=<etiket>` virgüllü), SIGKILL_SPAWN (kaçıncı süreç), SIGKILL_IP_HMAC_KEY,
 // SIGKILL_EXPIRE_SEC (pg-boss iş süresi).
 import { createHash } from 'node:crypto';
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PgBoss } from 'pg-boss';
 import { createPrisma } from '../../src/db.ts';
+import { createBossQueue } from '../../src/jobs/enqueue.ts';
 import { mediaJobs } from '../../src/jobs/media-jobs.ts';
 import { JOBS } from '../../src/jobs/queues.ts';
 import { registerJobs, type JobLogger } from '../../src/jobs/registry.ts';
@@ -33,13 +34,13 @@ function env(name: string): string {
   return value;
 }
 
-/**
- * Testte kısaltılan pg-boss iş süresi (testten gelir, kuyruk ayarıyla aynı): ölen sürecin `active`
- * işi bu kadar sonra yeniden denenir.
- */
+/** pg-boss iş süresi (testten gelir, kuyruk ayarıyla aynı). Ölümden sonra süreyi test doldurur. */
 const SIGKILL_EXPIRE_SEC = Number(env('SIGKILL_EXPIRE_SEC'));
-/** Komşu beklemesi iş süresinin dolmasına yaklaşmasın (dolarsa iş aynı süreçte yeniden alınır). */
-const NEIGHBOUR_WAIT_MS = (SIGKILL_EXPIRE_SEC - 2) * 1000;
+/**
+ * Komşu beklemesinin güvenlik sınırı (olağan akışta dolmaz). İş süresinden kısadır: süre dolsaydı iş
+ * aynı süreçte yeniden alınırdı. Dolarsa sessizce yalnız ölmek yerine açık hata verilir.
+ */
+const NEIGHBOUR_WAIT_MS = (SIGKILL_EXPIRE_SEC - 15) * 1000;
 /** Sorunsuz işin işaretten sonra beklemesi: komşu, işareti görüp öldürene kadar B kesin sürüyor olsun. */
 const OK_HOLD_MS = 1500;
 
@@ -87,6 +88,7 @@ const [itemProcess] = mediaJobs({
   limiter: new RateLimiter(new PgRateLimitStore(prisma), env('SIGKILL_IP_HMAC_KEY'), systemClock),
   storage,
   gate,
+  jobs: createBossQueue(boss, () => {}),
   log: silent,
   // Kilit beklemesi denemeyi başlatmayı engellemesin (pay testte 0).
   deadlineMs: 60_000,
@@ -98,11 +100,17 @@ const [itemProcess] = mediaJobs({
       `${spawnIndex} ${tag} ${gate.activeCount} ${gate.isExclusive ? 1 : 0}\n`,
     );
     if (crash.has(sha)) {
-      // Paylaşımlı kilitteyse komşunun işaret satırını bekler (bulamazsa yalnız ölür; test iki
-      // durumu da kabul eder).
+      // Paylaşımlı kilitteyse komşunun işaret satırını bekler. Satır `open_attempts` artışından sonra
+      // yazılır; sabit süre bekleyip ölmek B'yi bu ikisinin arasında öldürebiliyordu (A16, K-4).
       if (!gate.isExclusive && tags.size > 1) {
         const until = Date.now() + NEIGHBOUR_WAIT_MS;
-        while (Date.now() < until && !neighbourStarted()) await sleep(50);
+        while (!neighbourStarted()) {
+          if (Date.now() >= until) {
+            writeSync(2, `Komşu iş ${NEIGHBOUR_WAIT_MS} ms içinde başlamadı\n`);
+            process.exit(3);
+          }
+          await sleep(50);
+        }
       }
       process.kill(process.pid, 'SIGKILL');
       await sleep(10_000); // SIGKILL anında teslim edilir; buraya gelinmez.

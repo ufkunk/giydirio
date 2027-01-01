@@ -162,6 +162,17 @@ export function listUploadFiles(): string[] {
   return [...filesIn(uploadDirectory()), ...filesIn(legacyUploadDirectoryFor(Platform.OS))];
 }
 
+/**
+ * Kuyruk kopyasının bugünkü yolu: bu platformun klasörü, orada yoksa önceki derlemelerin klasörü.
+ * İkisinde de yoksa bu platformun klasöründeki (var olmayan) yol döner.
+ */
+export function locateUploadFile(fileName: string): string {
+  const current = new File(uploadDirectory(), fileName);
+  if (current.exists) return current.uri;
+  const legacy = new File(legacyUploadDirectoryFor(Platform.OS), fileName);
+  return legacy.exists ? legacy.uri : current.uri;
+}
+
 /** Seçim kullanılmadı (× ile kapatıldı): seçicinin önbellek kopyaları silinir. */
 export function discardPickedAssets(assets: readonly PickedAsset[]): void {
   for (const asset of assets) deletePickerCopy(asset.uri);

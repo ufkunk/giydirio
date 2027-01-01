@@ -3,6 +3,7 @@
 // sunucudan yeniden okunması gereken listeler bayat işaretlenir.
 import type { Share, UserSummary } from '@kombin/contract';
 import type { InfiniteData, QueryClient } from '@tanstack/react-query';
+import { cancelRefresh, patchQueriesData, patchQueryData } from '../query/patchCache.ts';
 import { ME_QUERY_KEY } from '../session/userData.ts';
 import { SHARE_KEYS, type FeedPage, type Liker } from '../share/api.ts';
 import { findShare, updateShareEverywhere } from '../share/hooks.ts';
@@ -99,7 +100,7 @@ export function afterBlock(client: QueryClient, user: UserSummary): string[] {
   const id = user.id;
   const shareIds = sharesOfAuthor(client, id);
   // Akış: kişinin kartları hemen kalkar (P-01'den gelindiyse; g6-ayarlar-4 M-02 notu).
-  client.setQueriesData<InfiniteData<FeedPage, unknown>>({ queryKey: SHARE_KEYS.feed }, (data) =>
+  patchQueriesData<InfiniteData<FeedPage, unknown>>(client, { queryKey: SHARE_KEYS.feed }, (data) =>
     filterPages<Share, FeedPage>(data, (share) => share.author.id !== id),
   );
   // Kişinin paylaşım ayrıntıları ve ızgarası artık görünmez. Ayrıntı sorgusu açık olsa da (P-02
@@ -117,24 +118,25 @@ export function afterBlock(client: QueryClient, user: UserSummary): string[] {
   // açıksa kalan kopya kapanana kadar "arkadaş değil" olur.
   const profileQuery = client.getQueryCache().find({ queryKey: SOCIAL_KEYS.user(id), exact: true });
   if (profileQuery && profileQuery.getObserversCount() > 0) {
-    client.setQueryData<UserProfile>(SOCIAL_KEYS.user(id), (profile) =>
+    patchQueryData<UserProfile>(client, SOCIAL_KEYS.user(id), (profile) =>
       profile ? { ...profile, relationship: { status: 'NONE', requestId: null } } : profile,
     );
   } else {
     client.removeQueries({ queryKey: SOCIAL_KEYS.user(id), exact: true });
   }
   // Arkadaş listesi ve gelen istekler.
-  client.setQueryData<Pages<Friend>>(SOCIAL_KEYS.friends, (data) =>
+  patchQueryData<Pages<Friend>>(client, SOCIAL_KEYS.friends, (data) =>
     filterPages<Friend, Page<Friend>>(data, (row) => row.id !== id),
   );
-  client.setQueryData<Pages<IncomingRequest>>(SOCIAL_KEYS.incoming, (data) =>
+  patchQueryData<Pages<IncomingRequest>>(client, SOCIAL_KEYS.incoming, (data) =>
     filterPages<IncomingRequest, Page<IncomingRequest>>(data, (row) => row.sender.id !== id),
   );
   // Arama ve beğenenler: kişi görünmez.
-  client.setQueriesData<UserWithRelationship[]>({ queryKey: SOCIAL_KEYS.searchRoot }, (rows) =>
+  patchQueriesData<UserWithRelationship[]>(client, { queryKey: SOCIAL_KEYS.searchRoot }, (rows) =>
     rows?.filter((row) => row.user.id !== id),
   );
-  client.setQueriesData<Pages<Liker>>(
+  patchQueriesData<Pages<Liker>>(
+    client,
     { predicate: (query) => shareIdOf(query.queryKey, 'likes') !== null },
     (data) => filterPages<Liker, Page<Liker>>(data, (row) => row.user.id !== id),
   );
@@ -177,8 +179,8 @@ function sharesOfAuthor(client: QueryClient, authorId: string): string[] {
 export async function afterUnblock(client: QueryClient, userId: string): Promise<void> {
   // Sürmekte olan (eski) liste okuması satırı geri getirmesin (Kugisaki M6b K-4): önce iptal
   // edilir (iptalin eski veriye dönüşü bitene kadar beklenir), sonra satır kaldırılır.
-  await client.cancelQueries({ queryKey: BLOCK_KEYS.blocks });
-  client.setQueryData<Pages<BlockedUser>>(BLOCK_KEYS.blocks, (data) =>
+  await cancelRefresh(client, { queryKey: BLOCK_KEYS.blocks });
+  patchQueryData<Pages<BlockedUser>>(client, BLOCK_KEYS.blocks, (data) =>
     filterPages<BlockedUser, Page<BlockedUser>>(data, (row) => row.id !== userId),
   );
   client.removeQueries({ queryKey: SOCIAL_KEYS.user(userId) });
@@ -192,7 +194,7 @@ export async function afterUnblock(client: QueryClient, userId: string): Promise
 export function afterShareReported(client: QueryClient, shareId: string): void {
   const authorId = findShare(client, shareId)?.author.id;
   updateShareEverywhere(client, shareId, () => null);
-  client.setQueriesData<Pages<Share>>({ queryKey: ['social', 'userShares'] }, (data) =>
+  patchQueriesData<Pages<Share>>(client, { queryKey: ['social', 'userShares'] }, (data) =>
     filterPages<Share, Page<Share>>(data, (share) => share.id !== shareId),
   );
   // Açık P-02'deki (aktif) sorgu da silinir; kalıcı önbellekte kalmaz (Kugisaki M6b K-1).

@@ -2,6 +2,7 @@
 // kopyalarını birlikte güncelleyen yardımcılar (beğeni, açıklama, silme).
 import { ERROR_CODES, type Share } from '@kombin/contract';
 import {
+  matchQuery,
   useInfiniteQuery,
   useQueryClient,
   type InfiniteData,
@@ -9,6 +10,7 @@ import {
 } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../api/errors.ts';
+import { patchQueriesData, patchQueryData, restartRefresh } from '../query/patchCache.ts';
 import type { Page } from '../wear/api.ts';
 import { nextCursorOf } from '../wear/hooks.ts';
 import {
@@ -90,18 +92,42 @@ function mapPages<P extends Page<Share>>(
 
 /** Paylaşımın akış, ayrıntı ve Paylaşımlarım kopyalarını değiştirir (`null`: kaldır). */
 export function updateShareEverywhere(client: QueryClient, id: string, change: ShareChange): void {
-  client.setQueriesData<InfiniteData<FeedPage, unknown>>({ queryKey: SHARE_KEYS.feed }, (data) =>
+  patchQueriesData<InfiniteData<FeedPage, unknown>>(client, { queryKey: SHARE_KEYS.feed }, (data) =>
     mapPages(data, change, id),
   );
-  client.setQueriesData<InfiniteData<Page<Share>, unknown>>(
+  patchQueriesData<InfiniteData<Page<Share>, unknown>>(
+    client,
     { queryKey: SHARE_KEYS.myRoot },
     (data) => mapPages(data, change, id),
   );
-  const detail = client.getQueryData<Share>(SHARE_KEYS.share(id));
-  if (detail) {
-    const next = change(detail);
-    if (next) client.setQueryData(SHARE_KEYS.share(id), next);
-  }
+  // `null` (kaldır) ayrıntı kopyasına dokunmaz; onu çağıran siler.
+  patchQueryData<Share>(client, SHARE_KEYS.share(id), (detail) =>
+    detail ? (change(detail) ?? undefined) : detail,
+  );
+}
+
+const shareListKeys = (id: string) => [SHARE_KEYS.feed, SHARE_KEYS.myRoot, SHARE_KEYS.share(id)];
+
+/**
+ * Paylaşım değişikliği sunucuya yazıldı: yoldaki yenilemeler değişiklikten önce okunmuş olabilir,
+ * baştan başlatılır.
+ */
+export function restartShareRefreshes(client: QueryClient, id: string): void {
+  for (const key of shareListKeys(id)) restartRefresh(client, key);
+}
+
+/**
+ * Yazma isteği sürerken tamamlanan yenileme yazmadan önce okunmuş olabilir; gelen kopyaya iyimser
+ * değer aynı anda yeniden işlenir, ekran eski değeri göstermez. Sonraki sayfa isteği kapsam dışıdır:
+ * eldeki satırlara dokunmaz (useNextPage.ts). Dönen işlev bırakır.
+ */
+function keepDuringRefresh(client: QueryClient, id: string, apply: () => void): () => void {
+  return client.getQueryCache().subscribe((event) => {
+    if (event.type !== 'updated') return;
+    const { action, query } = event;
+    if (action.type !== 'success' || action.manual || query.state.fetchMeta?.fetchMore) return;
+    if (shareListKeys(id).some((queryKey) => matchQuery({ queryKey }, query))) apply();
+  });
 }
 
 export function findShare(client: QueryClient, id: string): Share | undefined {
@@ -159,15 +185,22 @@ export function useLikeActions() {
       const id = share.id;
       if (busy.current.has(id)) return;
       const current = findShare(client, id) ?? share;
-      if (current.likedByMe === liked) return;
+      if (current.likedByMe === liked) {
+        // Yenileme istenen hâli zaten getirdi ("Tekrar dene"nin yapacağı iş kalmadı).
+        setError(id, null);
+        return;
+      }
       busy.current.add(id);
       setError(id, null);
       const delta = liked ? 1 : -1;
-      updateShareEverywhere(client, id, (item) => ({
-        ...item,
-        likedByMe: liked,
-        likeCount: Math.max(0, item.likeCount + delta),
-      }));
+      const showLiked = () =>
+        updateShareEverywhere(client, id, (item) =>
+          item.likedByMe === liked
+            ? item
+            : { ...item, likedByMe: liked, likeCount: Math.max(0, item.likeCount + delta) },
+        );
+      showLiked();
+      const release = keepDuringRefresh(client, id, showLiked);
       try {
         const response = await setLike(id, liked);
         updateShareEverywhere(client, id, (item) => ({
@@ -175,15 +208,22 @@ export function useLikeActions() {
           likedByMe: response.liked,
           likeCount: response.likeCount,
         }));
+        restartShareRefreshes(client, id);
         void client.invalidateQueries({ queryKey: SHARE_KEYS.likes(id) });
       } catch (error) {
-        // Geri alma yalnız iyimser değeri taşıyan kopyalara uygulanır: araya giren bir yenileme
-        // sunucunun değerini getirdiyse eski değerle ezilmez (Kugisaki K-5).
+        // Eski değeri taşıyan kopya olduğu gibi kalır (Kugisaki K-5). İstenen değeri taşıyan kopyada
+        // değerin iyimser mi, araya giren yenilemeyle sunucudan mı geldiği ayırt edilemez; geri alınır.
         updateShareEverywhere(client, id, (item) =>
           item.likedByMe === liked
             ? { ...item, likedByMe: !liked, likeCount: Math.max(0, item.likeCount - delta) }
             : item,
         );
+        // Yanıt gelmediyse istek sunucuda işlenmiş olabilir: doğru değer sunucudan alınır.
+        if (!(error instanceof ApiError)) {
+          for (const queryKey of [...shareListKeys(id), SHARE_KEYS.likes(id)]) {
+            void client.invalidateQueries({ queryKey });
+          }
+        }
         if (error instanceof ApiError && error.status === 404) {
           setError(id, { kind: 'notFound' });
         } else if (error instanceof ApiError) {
@@ -196,6 +236,7 @@ export function useLikeActions() {
           setError(id, { kind: 'offline', liked });
         }
       } finally {
+        release();
         busy.current.delete(id);
       }
     },

@@ -39,10 +39,12 @@ describeDb('e-posta işleri ve günlük kota (Postgres)', () => {
     deps = { prisma, clock, log: silentLog, sender, config: CONFIG };
   });
 
+  const codeExpiresAt = () => new Date(clock.now().getTime() + 60_000).toISOString();
   const code = (registration: boolean) =>
     handleEmailCode(deps, {
       to: 'a@b.test',
       code: '123456',
+      codeExpiresAt: codeExpiresAt(),
       purpose: 'EMAIL_VERIFY',
       registration,
     });
@@ -78,7 +80,13 @@ describeDb('e-posta işleri ve günlük kota (Postgres)', () => {
     expect(
       await handleEmailCode(
         { ...deps, sender: limited },
-        { to: 'a@b.test', code: '1', purpose: 'PASSWORD_RESET', registration: false },
+        {
+          to: 'a@b.test',
+          code: '1',
+          codeExpiresAt: codeExpiresAt(),
+          purpose: 'PASSWORD_RESET',
+          registration: false,
+        },
       ),
     ).toBe('quota');
     expect((await dailyUsage(prisma, CONFIG, clock.now())).total).toBe(10);
@@ -96,7 +104,13 @@ describeDb('e-posta işleri ve günlük kota (Postgres)', () => {
     await expect(
       handleEmailCode(
         { ...deps, sender: flaky },
-        { to: 'a@b.test', code: '1', purpose: 'PASSWORD_RESET', registration: false },
+        {
+          to: 'a@b.test',
+          code: '1',
+          codeExpiresAt: codeExpiresAt(),
+          purpose: 'PASSWORD_RESET',
+          registration: false,
+        },
       ),
     ).rejects.toThrow();
   });

@@ -681,6 +681,59 @@ describe('P-01 Akış (13.1)', () => {
     await fireEvent(screen.getByTestId('feed-list'), 'endReached');
     await waitFor(() => expect(screen.getByTestId(`share-${shareId(2)}`)).toBeTruthy());
   });
+
+  it('sonraki sayfa INVALID_CURSOR: akış baştan yüklenir, hata görünmez', async () => {
+    const server = startOutfitServer();
+    let expired = false;
+    addRoutes(server, (request, path) => {
+      if (path !== '/feed') return null;
+      if (request.url.includes('cursor=c2')) {
+        expired = true;
+        return apiError(400, 'INVALID_CURSOR', 'Liste yenilenmeli.');
+      }
+      return expired ? feedPage([friendShare(3)]) : feedPage([friendShare(1)], 'c2');
+    });
+    seedSession();
+    await renderApp('/');
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(1)}`)).toBeTruthy());
+    await fireEvent(screen.getByTestId('feed-list'), 'endReached');
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(3)}`)).toBeTruthy());
+    expect(screen.queryByTestId(`share-${shareId(1)}`)).toBeNull();
+    expect(screen.queryByTestId('feed-next-error')).toBeNull();
+    const nextPages = requestsTo(server, '/feed').map((r) => r.url.includes('cursor=c2'));
+    expect(nextPages).toEqual([false, true, false]);
+  });
+
+  it('diskten gelen eski akış yenilenemediyse sona inince sayfa istenmez; altta hata + "Tekrar dene"', async () => {
+    const server = startOutfitServer();
+    let fail = true;
+    addRoutes(server, (request, path) => {
+      if (path !== '/feed') return null;
+      if (fail) return apiError(400, 'VALIDATION_ERROR', 'Gönderilen bilgiler geçersiz.');
+      return request.url.includes('cursor=c2')
+        ? feedPage([friendShare(2)])
+        : feedPage([friendShare(1)], 'c2');
+    });
+    seedSession();
+    const updatedAt = Date.now() - 6 * 24 * 3_600_000;
+    appQueryClient.setQueryData(
+      SHARE_KEYS.feed,
+      {
+        pages: [{ items: [friendShare(1)], nextCursor: 'c2', emptyReason: null }],
+        pageParams: [null],
+      },
+      { updatedAt },
+    );
+    await renderApp('/');
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(1)}`)).toBeTruthy());
+    await fireEvent(screen.getByTestId('feed-list'), 'endReached');
+    await waitFor(() => expect(screen.getByTestId('feed-next-error')).toBeTruthy());
+    expect(requestsTo(server, '/feed').some((r) => r.url.includes('cursor=c2'))).toBe(false);
+    expect(appQueryClient.getQueryState(SHARE_KEYS.feed)?.dataUpdatedAt).toBe(updatedAt);
+    fail = false;
+    await fireEvent.press(screen.getByTestId('feed-next-retry'));
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(2)}`)).toBeTruthy());
+  });
 });
 
 describe('Beğeni (13.2-13.4) ve P-03', () => {
@@ -704,6 +757,34 @@ describe('Beğeni (13.2-13.4) ve P-03', () => {
     expect(screen.getByRole('button', { name: FEED_TEXTS.unlike })).toBeSelected();
     await act(async () => release());
     await waitFor(() => expect(screen.getByText('5 beğeni')).toBeTruthy());
+  });
+
+  it('sonraki sayfa yoldayken yapılan beğeni, sayfa gelince geri dönmez', async () => {
+    const server = startOutfitServer();
+    let release: () => void = () => undefined;
+    addRoutes(server, (request, path) => {
+      if (path === '/feed') {
+        if (!request.url.includes('cursor=c2')) return feedPage([friendShare(1)], 'c2');
+        return new Promise<Response>((resolve) => {
+          release = () => resolve(feedPage([friendShare(2)]));
+        });
+      }
+      return path === `/shares/${shareId(1)}/like`
+        ? jsonResponse(200, { liked: true, likeCount: 3 })
+        : null;
+    });
+    seedSession();
+    await renderApp('/');
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(1)}-like`)).toBeTruthy());
+    await fireEvent(screen.getByTestId('feed-list'), 'endReached');
+    await waitFor(() => expect(requestsTo(server, '/feed')).toHaveLength(2));
+    await fireEvent.press(screen.getByTestId(`share-${shareId(1)}-like`));
+    await waitFor(() => expect(screen.getByText('3 beğeni')).toBeTruthy());
+    await act(async () => release());
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(2)}`)).toBeTruthy());
+    const card = within(screen.getByTestId(`share-${shareId(1)}`));
+    expect(card.getByText('3 beğeni')).toBeTruthy();
+    expect(card.getByRole('button', { name: FEED_TEXTS.unlike })).toBeSelected();
   });
 
   it('bağlantı yok: eski hâline döner, "Bağlantı yok." + "Tekrar dene" aynı isteği yineler', async () => {
@@ -798,8 +879,13 @@ describe('Beğeni (13.2-13.4) ve P-03', () => {
   it('K-5: geri alma araya giren yenilemenin değerini eski değerle ezmez', async () => {
     const server = startOutfitServer();
     let reject: (error: Error) => void = () => undefined;
+    let feeds = 0;
     addRoutes(server, (_request, path) => {
-      if (path === '/feed') return feedPage([friendShare(1)]);
+      if (path === '/feed') {
+        feeds += 1;
+        // Hatadan sonraki yenileme yanıtsız kalır: ekranda geri almanın bıraktığı değer görünür.
+        return feeds === 1 ? feedPage([friendShare(1)]) : new Promise<Response>(() => undefined);
+      }
       if (path === `/shares/${shareId(1)}/like`) {
         return new Promise<Response>((_resolve, fail) => {
           reject = fail;
@@ -832,6 +918,46 @@ describe('Beğeni (13.2-13.4) ve P-03', () => {
       expect(screen.getByTestId(`share-${shareId(1)}-like-offline`)).toBeTruthy(),
     );
     expect(screen.getByText('5 beğeni')).toBeTruthy();
+  });
+
+  it('A19 K-C: beğeni sunucuda işlendi, yanıtı kayboldu: doğru değer sunucudan alınır, "Tekrar dene" ikinci istek atmaz', async () => {
+    const server = startOutfitServer();
+    let reject: (error: Error) => void = () => undefined;
+    let liked = false;
+    addRoutes(server, (_request, path) => {
+      if (path === '/feed') {
+        return feedPage([friendShare(1, liked ? { likedByMe: true, likeCount: 3 } : {})]);
+      }
+      if (path === `/shares/${shareId(1)}/like`) {
+        liked = true;
+        return new Promise<Response>((_resolve, fail) => {
+          reject = fail;
+        });
+      }
+      return null;
+    });
+    seedSession();
+    await renderApp('/');
+    await waitFor(() => expect(screen.getByTestId(`share-${shareId(1)}-like`)).toBeTruthy());
+    await fireEvent.press(screen.getByTestId(`share-${shareId(1)}-like`));
+    await waitFor(() => expect(liked).toBe(true));
+    // İstek sürerken yenileme sunucudaki beğeniyi getirir.
+    await act(async () => {
+      await appQueryClient.refetchQueries({ queryKey: SHARE_KEYS.feed });
+    });
+    await act(async () => {
+      reject(new TypeError('Network request failed'));
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId(`share-${shareId(1)}-like-offline`)).toBeTruthy(),
+    );
+    await waitFor(() => expect(screen.getByText('3 beğeni')).toBeTruthy());
+    expect(screen.getByRole('button', { name: FEED_TEXTS.unlike })).toBeSelected();
+    await fireEvent.press(screen.getByTestId(`share-${shareId(1)}-like-retry`));
+    await waitFor(() =>
+      expect(screen.queryByTestId(`share-${shareId(1)}-like-offline`)).toBeNull(),
+    );
+    expect(requestsTo(server, `/shares/${shareId(1)}/like`, 'PUT')).toHaveLength(1);
   });
 
   it('"N beğeni" → P-03 beğenenler listesi', async () => {
@@ -945,6 +1071,72 @@ describe('P-04 ⋯ menüsü, P-05, P-02', () => {
       expect(screen.getByTestId(`share-${shareId(1)}-caption`)).toHaveTextContent(/Güneş açtı/),
     );
   });
+
+  it.each(['açıklama', 'silme'])(
+    'A19 K-2: akış yenilemesi yoldayken %s: işlemden önce okunmuş yanıt eski kartı geri getirmez',
+    async (action) => {
+      const server = startOutfitServer();
+      let changed = false;
+      let hold = false;
+      const held: ((response: Response) => void)[] = [];
+      const current = () =>
+        !changed
+          ? feedPage([ownShare(1)])
+          : action === 'silme'
+            ? feedPage([], null, 'NO_SHARES')
+            : feedPage([ownShare(1, { caption: 'Güneş açtı' })]);
+      addRoutes(server, (request, path) => {
+        if (path === '/feed') {
+          if (!hold) return current();
+          return new Promise<Response>((resolve) => held.push(resolve)) as never;
+        }
+        if (path !== `/shares/${shareId(1)}`) return null;
+        if (request.method === 'DELETE') {
+          changed = true;
+          return new Response(null, { status: 204 });
+        }
+        if (request.method === 'PATCH') {
+          changed = true;
+          return jsonResponse(200, { share: ownShare(1, { caption: 'Güneş açtı' }) });
+        }
+        return jsonResponse(200, { share: ownShare(1) });
+      });
+      seedSession();
+      await renderApp('/');
+      await waitFor(() => expect(screen.getByTestId(`share-${shareId(1)}-menu`)).toBeTruthy());
+      hold = true;
+      await act(async () => {
+        void appQueryClient.refetchQueries({ queryKey: ['social', 'feed'] });
+      });
+      await waitFor(() => expect(held).toHaveLength(1));
+      const stale = current();
+      hold = false;
+      await fireEvent.press(screen.getByTestId(`share-${shareId(1)}-menu`));
+      if (action === 'silme') {
+        await waitFor(() => expect(screen.getByTestId('share-menu-delete')).toBeTruthy());
+        await fireEvent.press(screen.getByTestId('share-menu-delete'));
+        await waitFor(() => expect(screen.getByTestId('share-delete-confirm')).toBeTruthy());
+        await fireEvent.press(screen.getByTestId('share-delete-confirm'));
+        await waitFor(() => expect(screen.queryByTestId(`share-${shareId(1)}`)).toBeNull());
+      } else {
+        await waitFor(() => expect(screen.getByTestId('share-menu-edit')).toBeTruthy());
+        await fireEvent.press(screen.getByTestId('share-menu-edit'));
+        await waitFor(() => expect(screen.getByTestId('edit-caption')).toBeTruthy());
+        await fireEvent.changeText(screen.getByTestId('edit-caption'), 'Güneş açtı');
+        await fireEvent.press(screen.getByTestId('edit-save'));
+        await waitFor(() => expect(screen.queryByTestId('edit-caption')).toBeNull());
+      }
+      await act(async () => {
+        held[0]?.(stale);
+        await jest.advanceTimersByTimeAsync(20);
+      });
+      if (action === 'silme') {
+        expect(screen.queryByTestId(`share-${shareId(1)}`)).toBeNull();
+      } else {
+        expect(screen.getByTestId(`share-${shareId(1)}-caption`)).toHaveTextContent(/Güneş açtı/);
+      }
+    },
+  );
 
   it('P-05 SHARE_HIDDEN: kutu, "Kaydet" pasif', async () => {
     const server = startOutfitServer();
@@ -1124,6 +1316,7 @@ describe('Bekleyen paylaşım kartı', () => {
       sessionOwner: () => USER_ID,
       upload,
       fetchShare: () => Promise.reject(new Error('çağrılmamalı')),
+      locateFile: (name) => `file:///doc/kombin-shares/${name}`,
       fileExists: (uri) => files.has(uri),
       deleteFile: (uri) => files.delete(uri),
       deleteAllFiles: () => files.clear(),

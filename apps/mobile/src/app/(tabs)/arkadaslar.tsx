@@ -19,6 +19,7 @@ import { Icon } from '../../components/Icon.tsx';
 import { Segmented } from '../../components/Segmented.tsx';
 import { useIsOnline } from '../../network/online.ts';
 import { StateBlock } from '../../outfit/StateBlock.tsx';
+import { useNextPage } from '../../query/useNextPage.ts';
 import { ME_QUERY_KEY } from '../../session/userData.ts';
 import { relativeTime } from '../../share/texts.ts';
 import { SOCIAL_KEYS, type Friend, type IncomingRequest } from '../../social/api.ts';
@@ -119,6 +120,7 @@ function FriendsList({ header }: { header: ReactElement }) {
   const client = useQueryClient();
   const online = useIsOnline();
   const query = useFriends();
+  const more = useNextPage(SOCIAL_KEYS.friends, query);
   const friends = useMemo(() => {
     const seen = new Set<string>();
     const all: Friend[] = [];
@@ -173,21 +175,17 @@ function FriendsList({ header }: { header: ReactElement }) {
       ListEmptyComponent={empty}
       ListFooterComponent={
         <PageFooter
-          loading={query.isFetchingNextPage}
-          error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : nextPageError}
-          onRetry={() => void query.fetchNextPage()}
+          loading={more.loading}
+          error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : more.error}
+          onRetry={more.retry}
           testID="friends-next"
         />
       }
       onEndReachedThreshold={0.5}
-      onEndReached={() => {
-        if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-          void query.fetchNextPage();
-        }
-      }}
+      onEndReached={more.onEndReached}
       refreshControl={
         <RefreshControl
-          refreshing={query.isRefetching && !query.isFetchingNextPage}
+          refreshing={query.isRefetching && !more.loading}
           onRefresh={() => {
             void query.refetch();
             // Profildeki arkadaş sayısı da yenilenir (sözleşme 6.1 istemci kuralı).
@@ -223,18 +221,20 @@ function RequestsList({
   const router = useRouter();
   const online = useIsOnline();
   const query = useIncomingRequests();
+  const more = useNextPage(SOCIAL_KEYS.incoming, query);
+  const { outcomes } = actions;
   const requests = useMemo(() => {
     const seen = new Set<string>();
     const all: IncomingRequest[] = [];
     for (const page of query.data?.pages ?? []) {
       for (const request of page.items) {
-        if (seen.has(request.id)) continue;
+        if (seen.has(request.id) || outcomes.get(request.id) === 'rejected') continue;
         seen.add(request.id);
         all.push(request);
       }
     }
     return all;
-  }, [query.data]);
+  }, [query.data, outcomes]);
   const nextPageError = query.isFetchNextPageError ? query.error : null;
   useInvalidCursorReset(nextPageError, SOCIAL_KEYS.incoming);
 
@@ -262,35 +262,31 @@ function RequestsList({
       key="requests"
       testID="requests-list"
       data={requests}
-      extraData={[actions.outcomes, actions.problems]}
+      extraData={[outcomes, actions.problems]}
       keyExtractor={(request) => request.id}
       contentContainerStyle={styles.list}
       ListHeaderComponent={header}
       ListEmptyComponent={empty}
       ListFooterComponent={
         <PageFooter
-          loading={query.isFetchingNextPage}
-          error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : nextPageError}
-          onRetry={() => void query.fetchNextPage()}
+          loading={more.loading}
+          error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : more.error}
+          onRetry={more.retry}
           testID="requests-next"
         />
       }
       onEndReachedThreshold={0.5}
-      onEndReached={() => {
-        if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-          void query.fetchNextPage();
-        }
-      }}
+      onEndReached={more.onEndReached}
       refreshControl={
         <RefreshControl
-          refreshing={query.isRefetching && !query.isFetchingNextPage}
+          refreshing={query.isRefetching && !more.loading}
           onRefresh={() => {
-            void query.refetch().then(() => actions.resetOutcomes());
+            void query.refetch().then(() => actions.clearProblems());
           }}
         />
       }
       renderItem={({ item, index }) => {
-        const accepted = item.accepted === true || actions.outcomes.get(item.id) === 'accepted';
+        const accepted = item.accepted === true || outcomes.get(item.id) === 'accepted';
         const problem = actions.problems.get(item.id);
         const time = relativeTime(item.createdAt);
         return (

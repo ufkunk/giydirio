@@ -22,6 +22,7 @@ import { TopBar } from '../components/TopBar.tsx';
 import { ShareImage } from '../media/ShareImage.tsx';
 import { useIsOnline } from '../network/online.ts';
 import { StateBlock } from '../outfit/StateBlock.tsx';
+import { useNextPage } from '../query/useNextPage.ts';
 import { ME_QUERY_KEY } from '../session/userData.ts';
 import { Initial } from '../share/ShareCard.tsx';
 import { relativeTime } from '../share/texts.ts';
@@ -81,6 +82,7 @@ export default function NotificationsScreen() {
   const insets = useSafeAreaInsets();
   const online = useIsOnline();
   const query = useNotifications();
+  const more = useNextPage(SOCIAL_KEYS.notifications, query);
   const refreshBadges = useRefreshBadges();
   useFocusEffect(
     useCallback(() => {
@@ -160,22 +162,18 @@ export default function NotificationsScreen() {
         ListFooterComponent={
           <View style={styles.padded}>
             <PageFooter
-              loading={query.isFetchingNextPage}
-              error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : nextPageError}
-              onRetry={() => void query.fetchNextPage()}
+              loading={more.loading}
+              error={isApiError(nextPageError, 'INVALID_CURSOR') ? null : more.error}
+              onRetry={more.retry}
               testID="notifications-next"
             />
           </View>
         }
         onEndReachedThreshold={0.5}
-        onEndReached={() => {
-          if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-            void query.fetchNextPage();
-          }
-        }}
+        onEndReached={more.onEndReached}
         refreshControl={
           <RefreshControl
-            refreshing={query.isRefetching && !query.isFetchingNextPage}
+            refreshing={query.isRefetching && !more.loading}
             onRefresh={() => void query.refetch()}
           />
         }

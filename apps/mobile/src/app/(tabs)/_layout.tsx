@@ -15,6 +15,7 @@ import { openLegal } from '../../auth/legalLinks.ts';
 import { RemovedSharesDialog } from '../../components/RemovedSharesDialog.tsx';
 import { TabBar } from '../../components/TabBar.tsx';
 import { TABS } from '../../navigation/tabs.ts';
+import { patchQueryData } from '../../query/patchCache.ts';
 import { ME_QUERY_KEY } from '../../session/userData.ts';
 import { SOCIAL_KEYS } from '../../social/api.ts';
 import { useBadgesPolling } from '../../social/badges.ts';
@@ -77,7 +78,7 @@ function RemovedSharesAlert() {
   const dismiss = useCallback(() => {
     if (ids.length === 0) return;
     setDismissed((current) => new Set([...current, ...ids]));
-    queryClient.setQueryData<Me>(ME_QUERY_KEY, (old) =>
+    patchQueryData<Me>(queryClient, ME_QUERY_KEY, (old) =>
       old && Array.isArray(old.pendingAlerts)
         ? {
             ...old,

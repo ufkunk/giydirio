@@ -34,6 +34,7 @@ import { ShareImage } from '../../media/ShareImage.tsx';
 import { useIsOnline } from '../../network/online.ts';
 import { StateBlock } from '../../outfit/StateBlock.tsx';
 import { useLocalDate } from '../../outfit/time.ts';
+import { useNextPage } from '../../query/useNextPage.ts';
 import { ME_QUERY_KEY } from '../../session/userData.ts';
 import { SHARE_KEYS } from '../../share/api.ts';
 import { useShareBridge } from '../../share/bridge.ts';
@@ -44,6 +45,7 @@ import { takeShareFlash } from '../../share/ShareMenu.tsx';
 import { GRID_TEXTS } from '../../share/texts.ts';
 import { useTheme } from '../../theme/theme.ts';
 import { radius, sizes, spacing, typography } from '../../theme/tokens.ts';
+import { WEAR_KEYS } from '../../wear/api.ts';
 import { useWearLogs, wornRows } from '../../wear/hooks.ts';
 import { WORN_TEXTS as T, upperTr } from '../../wear/texts.ts';
 import { WornLogCard } from '../../wear/WornLogCard.tsx';
@@ -175,6 +177,7 @@ function SharesGrid({ header, userId }: { header: ReactElement; userId: string |
   const router = useRouter();
   const { width } = useWindowDimensions();
   const query = useMyShares(userId);
+  const more = useNextPage(SHARE_KEYS.myShares(userId ?? 'none'), query);
   const shares = useMemo(() => uniqueItems(query.data?.pages), [query.data]);
   const tile = (width - GRID_GAP * (COLUMNS - 1)) / COLUMNS;
 
@@ -241,21 +244,17 @@ function SharesGrid({ header, userId }: { header: ReactElement; userId: string |
       ListEmptyComponent={empty}
       ListFooterComponent={
         <PageFooter
-          loading={query.isFetchingNextPage}
-          error={query.isFetchNextPageError ? query.error : null}
-          onRetry={() => void query.fetchNextPage()}
+          loading={more.loading}
+          error={more.error}
+          onRetry={more.retry}
           testID="shares-next"
         />
       }
       onEndReachedThreshold={0.5}
-      onEndReached={() => {
-        if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-          void query.fetchNextPage();
-        }
-      }}
+      onEndReached={more.onEndReached}
       refreshControl={
         <RefreshControl
-          refreshing={query.isRefetching && !query.isFetchingNextPage}
+          refreshing={query.isRefetching && !more.loading}
           onRefresh={() => void query.refetch()}
         />
       }
@@ -317,6 +316,7 @@ function WornList({ header }: { header: ReactElement }) {
   const queue = useShareQueue();
   const today = useLocalDate();
   const query = useWearLogs();
+  const more = useNextPage(WEAR_KEYS.wearLogs, query);
 
   const logs = useMemo(() => {
     const seen = new Set<string>();
@@ -383,22 +383,17 @@ function WornList({ header }: { header: ReactElement }) {
       ListEmptyComponent={empty}
       ListFooterComponent={
         <PageFooter
-          loading={query.isFetchingNextPage}
-          error={query.isFetchNextPageError ? query.error : null}
-          onRetry={() => void query.fetchNextPage()}
+          loading={more.loading}
+          error={more.error}
+          onRetry={more.retry}
           testID="worn-next"
         />
       }
       onEndReachedThreshold={0.5}
-      onEndReached={() => {
-        // Sonraki sayfa hatasında kendiliğinden yinelenmez; "Tekrar dene" ile istenir.
-        if (query.hasNextPage && !query.isFetchingNextPage && !query.isFetchNextPageError) {
-          void query.fetchNextPage();
-        }
-      }}
+      onEndReached={more.onEndReached}
       refreshControl={
         <RefreshControl
-          refreshing={query.isRefetching && !query.isFetchingNextPage}
+          refreshing={query.isRefetching && !more.loading}
           onRefresh={() => void query.refetch()}
         />
       }

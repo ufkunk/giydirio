@@ -2,11 +2,14 @@
 // hâl, yüklenemeyen kartın onaysız "Kaldır"ı; G-08 kirli anahtarı, silme onayı, görünüm seçimi;
 // G-06 etiketleme; G-04 kuyruğu durduran kutular.
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { onlineManager } from '@tanstack/react-query';
 import * as ImagePicker from 'expo-image-picker';
 import { act, fireEvent, screen, waitFor, within } from 'expo-router/testing-library';
 import { appQueryClient } from '../src/query/queryClient';
 import { UPLOAD_QUEUE_STORAGE_KEY } from '../src/upload/engine';
+import { uploadQueue } from '../src/upload/queue';
 import type { QueueEntry, StoredQueue } from '../src/upload/types';
+import { applyItemUpdate, findCachedItem } from '../src/wardrobe/hooks';
 import { WARDROBE_TEXTS } from '../src/wardrobe/texts';
 import { USER_ID, renderApp, resetApp, seedSession } from './appHarness';
 import { fileSet, jsonResponse } from './helpers';
@@ -116,6 +119,33 @@ describe('G-01 gardırop', () => {
     // Onay penceresi yok; liste yenilenince kart kalkar.
     expect(screen.queryByText('Parça silinsin mi?')).toBeNull();
     await waitFor(() => expect(screen.queryByTestId(`card-${failed.id}`)).toBeNull());
+  });
+});
+
+describe('G-01 sonraki sayfa', () => {
+  it('sayfa yoldayken kaydedilen parça düzenlemesi, sayfa gelince geri dönmez', async () => {
+    const server = startServer([makeItem(1), makeItem(2)]);
+    let release: () => void = () => undefined;
+    server.override = (_request, path) => {
+      if (!path.startsWith('/wardrobe/items?')) return null;
+      if (!path.includes('cursor=c2')) {
+        return jsonResponse(200, { items: [makeItem(1)], nextCursor: 'c2' });
+      }
+      // `mockFetch` sözü bekler; sahte sunucunun türü yalnız eşzamanlı yanıt tanımlar.
+      return new Promise<Response>((resolve) => {
+        release = () => resolve(jsonResponse(200, { items: [makeItem(2)], nextCursor: null }));
+      }) as unknown as Response;
+    };
+    await openWardrobe();
+    await waitFor(() => expect(screen.getByTestId(`card-${itemId(1)}`)).toBeTruthy());
+    await fireEvent(screen.getByTestId(`card-${itemId(1)}`), 'onEndReached');
+    await waitFor(() =>
+      expect(server.requests.some((r) => r.url.includes('cursor=c2'))).toBe(true),
+    );
+    await act(async () => applyItemUpdate(appQueryClient, makeItem(1, { isDirty: true })));
+    await act(async () => release());
+    await waitFor(() => expect(screen.getByTestId(`card-${itemId(2)}`)).toBeTruthy());
+    expect(findCachedItem(appQueryClient, itemId(1))?.isDirty).toBe(true);
   });
 });
 
@@ -435,6 +465,34 @@ describe('G-04 yükleme kuyruğu (kalıcı kuyruktan)', () => {
     expect(screen.getByTestId('retry-reason')).toHaveTextContent(
       'Parça silip yer açınca tekrar deneyebilirsin.',
     );
+  });
+
+  it('A23: "bağlantı gelince denetlenecek" yalnız bağlantı yokken yazar', async () => {
+    startServer([]);
+    seedSession();
+    await renderApp('/yukleme');
+    await waitFor(() => expect(screen.getByTestId('upload-empty')).toBeTruthy());
+    const { id, fileName, fileUri, sourceHash } = entry(1);
+    fileSet().add(fileUri!);
+    await act(async () => {
+      onlineManager.setOnline(false);
+      uploadQueue.enqueue([{ id, fileName, fileUri: fileUri!, sourceHash }], {
+        duplicateChecked: false,
+        waitMs: 60_000,
+      });
+    });
+    const row = () => screen.getByTestId(`row-${id}`);
+    const pendingText = 'Gardırobunda olup olmadığı bağlantı gelince denetlenecek.';
+    expect(within(row()).getByText(`${pendingText} Sırada`)).toBeTruthy();
+    await act(async () => {
+      onlineManager.setOnline(true);
+    });
+    expect(uploadQueue.entryForUpload(id)).toMatchObject({
+      state: 'queued',
+      duplicateChecked: false,
+    });
+    expect(within(row()).getByText('Sırada')).toBeTruthy();
+    expect(screen.queryByText(pendingText, { exact: false })).toBeNull();
   });
 
   it('eklenmeyen dosyalar (413/422) adıyla; yeniden deneme yok', async () => {

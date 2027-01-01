@@ -11,8 +11,9 @@ import { isDeletionPausingQueues, subscribeDeletionPause } from '../account/dele
 import { apiRequest } from '../api/client.ts';
 import { appQueryClient, queryPersister } from '../query/queryClient.ts';
 import { getInstallId } from '../session/installId.ts';
+import { subscribeLegalAccepted } from '../session/legalAccepted.ts';
 import { getSessionState, subscribeSession } from '../session/session.ts';
-import { registerUserDataCleaner } from '../session/userData.ts';
+import { onCacheOwnerRestored, registerUserDataCleaner } from '../session/userData.ts';
 import {
   WARDROBE_KEYS,
   asItem,
@@ -21,8 +22,13 @@ import {
   fetchItemsByIds,
 } from '../wardrobe/api.ts';
 import { UploadEngine } from './engine.ts';
-import { deleteAllUploadFiles, deleteTempFiles, listUploadFiles } from './prepare.ts';
-import type { QueueData, QueueEntry } from './types.ts';
+import {
+  deleteAllUploadFiles,
+  deleteTempFiles,
+  listUploadFiles,
+  locateUploadFile,
+} from './prepare.ts';
+import type { QueueData, QueueEntry, QueueReadState } from './types.ts';
 
 /** Tek fotoğraf yüklemesinin süre sınırı (10 MB'a kadar gövde; sunucu 180 sn'de keser). */
 export const UPLOAD_TIMEOUT_MS = 180_000;
@@ -61,6 +67,7 @@ export const uploadQueue = new UploadEngine({
   duplicateCheck,
   fetchItems: (ids) => fetchItemsByIds(ids),
   deleteItem,
+  locateFile: locateUploadFile,
   fileExists: (uri) => new File(uri).exists,
   deleteFile: (uri) => {
     const file = new File(uri);
@@ -74,8 +81,13 @@ export const uploadQueue = new UploadEngine({
   },
 });
 
-// Çıkış, hesap silme ve 401 sonrası farklı kullanıcı girişi: kuyruk ve yerel kopyalar silinir.
-registerUserDataCleaner(() => uploadQueue.clear());
+// Oturum `401` ile düşünce kuyruk kalır, yalnız ona ait olmayan dosyalar silinir (S-300).
+registerUserDataCleaner(
+  () => uploadQueue.clear(),
+  // Açılışta sahibi okunamadığı için yüklenmemiş kuyruk, aynı kişi girince yüklenir.
+  (owner) =>
+    owner !== null && !uploadQueue.isLoaded() ? uploadQueue.load(owner) : uploadQueue.pruneFiles(),
+);
 
 /** Kök yerleşim bir kez çağırır: bağlantı, öne gelme ve oturum açılışında kuyruk sürer. */
 export function connectUploadQueue(): () => void {
@@ -91,8 +103,12 @@ export function connectUploadQueue(): () => void {
   const offDeletion = subscribeDeletionPause(() => {
     if (!isDeletionPausingQueues()) uploadQueue.resume();
   });
+  const offLegal = subscribeLegalAccepted(() => uploadQueue.resume());
+  const offOwner = onCacheOwnerRestored(() => uploadQueue.resume());
   uploadQueue.resume();
   return () => {
+    offLegal();
+    offOwner();
     offDeletion();
     offOnline();
     appState.remove();
@@ -105,5 +121,13 @@ export function useUploadQueue(): QueueData {
     uploadQueue.subscribe,
     uploadQueue.getSnapshot,
     uploadQueue.getSnapshot,
+  );
+}
+
+export function useUploadReadState(): QueueReadState {
+  return useSyncExternalStore(
+    uploadQueue.subscribe,
+    uploadQueue.getReadState,
+    uploadQueue.getReadState,
   );
 }

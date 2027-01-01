@@ -17,9 +17,10 @@ import {
   type Share,
 } from '@kombin/contract';
 import type { LightMyRequestResponse } from 'fastify';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '../src/db.ts';
-import { handleShareProcess, StagedMoveFailed } from '../src/jobs/media-jobs.ts';
+import { DeadlineExceeded, handleShareProcess, StagedMoveFailed } from '../src/jobs/media-jobs.ts';
+import { purgeDeletedMedia } from '../src/jobs/media-purge.ts';
 import { sweepProcessingShares } from '../src/jobs/media-sweep.ts';
 import { JOBS } from '../src/jobs/queues.ts';
 import { HOUR_MS } from '../src/lib/clock.ts';
@@ -37,13 +38,18 @@ import {
 } from './helpers.ts';
 import {
   counter,
+  fillFailuresMidway,
   insertItem,
   mediaDeps,
   multipart,
+  opsCount,
   request,
   runQueued,
+  silentLog,
+  slowPayload,
   solidJpeg,
   upload,
+  uploadFileCount,
 } from './wardrobe-helpers.ts';
 
 const NOW = new Date('2026-12-15T09:10:00.000Z');
@@ -354,6 +360,68 @@ describeDb('paylaşım, akış, beğeni ve bildirimler (Postgres, K7)', () => {
       expect(await prisma.share.count({ where: { id } })).toBe(0);
     });
 
+    it('gövde yavaş gelirken günlük 20 dolarsa 429 UPLOAD_FAILURE_LIMIT (kilit altında); eski FAILED satır kalır, geçici dosya yok', async () => {
+      const { logId } = await bareLog(me.userId);
+      const first = await postShare(me.token, { wearLogId: logId, itemIds: '[]' });
+      await processShares({ processSharePhoto: () => Promise.reject(new ContentError('decode')) });
+      const files = await uploadFileCount(storage);
+      await prisma.rateLimitCounter.deleteMany(); // ilk yüklemenin sayaçları beklemeyi yanıltmasın
+      const body = multipart({ wearLogId: logId, itemIds: '[]' }, { field: 'photo', data: red });
+      const res = await h.app.inject({
+        method: 'POST',
+        url: '/api/v1/shares',
+        payload: slowPayload(body.payload, () =>
+          fillFailuresMidway(prisma, deps().limiter, me.userId),
+        ),
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'idempotency-key': randomUUID(),
+        },
+      });
+      expect(res.statusCode, res.body).toBe(429);
+      expect(res.json().error.code).toBe('UPLOAD_FAILURE_LIMIT');
+      expect(Number(res.headers['retry-after'])).toBeGreaterThan(30); // gün sonuna kadar
+      const rows = await prisma.share.findMany({ select: { id: true, status: true } });
+      expect(rows).toEqual([{ id: first.json().share.id, status: 'FAILED' }]);
+      expect(await uploadFileCount(storage)).toBe(files);
+    });
+
+    it('kaydın parçaları alan denetiminden sonra silinirse 404; aynı anahtarlı FAILED satır kalır', async () => {
+      const { logId } = await bareLog(me.userId);
+      const key = randomUUID();
+      const first = await postShare(me.token, { wearLogId: logId, itemIds: '[]' }, red, key);
+      await processShares({ processSharePhoto: () => Promise.reject(new ContentError('decode')) });
+      const files = await uploadFileCount(storage);
+      // `users` kilidi isteği son transaction'ın başında bekletir; kayıt o sırada silinir.
+      const pending = await prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`SELECT 1 FROM users WHERE id = ${me.userId}::uuid FOR UPDATE`;
+          const retry = postShare(me.token, { wearLogId: logId, itemIds: '[]' }, red, key).then(
+            (r) => r,
+          );
+          await vi.waitFor(
+            async () => {
+              const [row] = await prisma.$queryRaw<{ n: number }[]>`
+                SELECT count(*)::int AS n FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+              expect(row!.n).toBeGreaterThan(0);
+            },
+            { timeout: 5_000 },
+          );
+          await tx.wearLog.delete({ where: { id: logId } });
+          return { retry };
+        },
+        { timeout: 10_000 },
+      );
+      const res = await pending.retry;
+      expect(res.statusCode, res.body).toBe(404);
+      const rows = await prisma.share.findMany({ select: { id: true, status: true } });
+      expect(rows).toEqual([{ id: first.json().share.id, status: 'FAILED' }]);
+      expect(await uploadFileCount(storage)).toBe(files);
+    });
+
     it('saatlik süpürme 1 saattir PROCESSING kalan paylaşımı FAILED yapar', async () => {
       const { logId } = await bareLog(me.userId);
       const res = await postShare(me.token, { wearLogId: logId, itemIds: '[]' });
@@ -469,6 +537,100 @@ describeDb('paylaşım, akış, beğeni ve bildirimler (Postgres, K7)', () => {
       });
       expect((await media(me.token, share.photo!.mediaId, 'small')).statusCode).toBe(404);
       expect((await request(h.app, 'DELETE', url, me.token)).statusCode).toBe(404);
+    });
+
+    it('12.6: çökmüş paylaşımın silinmesi yeniden denemede sayılır; sorunsuz deneme sürerken silme sayılmaz', async () => {
+      const post = async () => {
+        const { logId } = await bareLog(me.userId);
+        const res = await postShare(me.token, { wearLogId: logId, caption: '', itemIds: '[]' });
+        expect(res.statusCode, res.body).toBe(202);
+        return res.json().share.id as string;
+      };
+      const del = async (id: string) =>
+        expect((await request(h.app, 'DELETE', `/api/v1/shares/${id}`, me.token)).statusCode).toBe(
+          204,
+        );
+      const fine = await post();
+      await processShares({
+        processSharePhoto: async (input: Buffer) => {
+          await del(fine);
+          return processSharePhoto(input);
+        },
+      });
+      expect(await counter(prisma, 'upload_crash_day')).toBe(0);
+
+      const crashed = await post();
+      await expect(
+        processShares({ processSharePhoto: () => Promise.reject(new DeadlineExceeded()) }),
+      ).rejects.toBeInstanceOf(DeadlineExceeded);
+      await del(crashed);
+      await handleShareProcess(deps({ jobs: h.jobs }), {
+        data: { shareId: crashed },
+        retryCount: 1,
+      });
+      expect(await counter(prisma, 'upload_crash_day')).toBe(1);
+      expect(await counter(prisma, 'upload_failed_day')).toBe(1);
+    });
+
+    it('12.6: iş etkin değilken sayaç 1 ve iş sürerken sayaç 2 silmede sayılır; ikincisi freni tutar, şüpheli paylaşım kapanır', async () => {
+      const crashed = async (openAttempts: number) => {
+        const { logId } = await bareLog(me.userId);
+        const res = await postShare(me.token, { wearLogId: logId, itemIds: '[]' });
+        expect(res.statusCode, res.body).toBe(202);
+        const id = res.json().share.id as string;
+        await prisma.share.update({ where: { id }, data: { openAttempts } });
+        return id;
+      };
+      const del = async (id: string) =>
+        expect((await request(h.app, 'DELETE', `/api/v1/shares/${id}`, me.token)).statusCode).toBe(
+          204,
+        );
+      const status = async (id: string) =>
+        (await prisma.share.findUniqueOrThrow({ where: { id } })).status;
+      const totals = async () => [
+        await counter(prisma, 'upload_crash_day'),
+        await counter(prisma, 'upload_failed_day'),
+        await opsCount(prisma, 'upload_failed_crash'),
+      ];
+      const [one, two, suspect, fresh] = [
+        await crashed(1),
+        await crashed(2),
+        await crashed(1),
+        await crashed(0),
+      ];
+      await del(one);
+      expect(await totals()).toEqual([1, 1, 1]);
+      expect(await status(suspect)).toBe('PROCESSING');
+      h.jobs.setActive(JOBS.shareProcess, two); // ikinci deneme sürüyor: ilk çökme yine sayılır
+      await del(two);
+      await vi.waitFor(async () => expect(await status(suspect)).toBe('FAILED'));
+      expect(await totals()).toEqual([2, 3, 2]);
+      expect(await h.jobs.countUnsettledDeletions(prisma, me.userId)).toBe(0);
+      expect(await status(fresh)).toBe('PROCESSING');
+    });
+
+    it('12.6: deneme sürerken silinir, deneme içerik hatasıyla biter: sayılmaz, işaret iş bitmeden kalkar', async () => {
+      const { logId } = await bareLog(me.userId);
+      const res = await postShare(me.token, { wearLogId: logId, itemIds: '[]' });
+      const id = res.json().share.id as string;
+      const run = (retryCount: number) =>
+        handleShareProcess(
+          deps({
+            jobs: h.jobs,
+            processSharePhoto: async () => {
+              await request(h.app, 'DELETE', `/api/v1/shares/${id}`, me.token);
+              expect(await h.jobs.countUnsettledDeletions(prisma, me.userId)).toBe(1);
+              throw new ContentError('decode');
+            },
+          }),
+          { data: { shareId: id }, retryCount },
+        );
+      h.jobs.setActive(JOBS.shareProcess, id);
+      await run(0);
+      expect(await h.jobs.countUnsettledDeletions(prisma, me.userId)).toBe(0);
+      await run(1); // complete kayboldu: yeniden deneme çökme saymaz
+      expect(await counter(prisma, 'upload_crash_day')).toBe(0);
+      expect(await counter(prisma, 'upload_failed_day')).toBe(0);
     });
 
     it('12.6: otomatik gizli paylaşımın kaydı açık kalır, content_deleted_at yazılır', async () => {
@@ -830,6 +992,117 @@ describeDb('paylaşım, akış, beğeni ve bildirimler (Postgres, K7)', () => {
       // Tekrar çalışan iş bekleyen dosya bulmaz, hiçbir şeye dokunmaz.
       await handleShareProcess(deps(), { data: { shareId }, retryCount: 2 });
       expect(await files('shares')).toBe(2);
+    });
+
+    /**
+     * Kopyalı paylaşım işi kuyrukta; `beforeMove`. taşımadan (toplam 3) hemen önce `remove` ve
+     * `media.purge` çalışır.
+     */
+    async function deletedBeforeMove(
+      remove: (shareId: string, itemId: string) => Promise<unknown>,
+      beforeMove = 1,
+    ) {
+      const top = await readyItem(me, 'TOP');
+      const logId = await wearLog(me.userId, [{ id: top.id, category: 'TOP' }]);
+      const res = await postShare(me.token, {
+        wearLogId: logId,
+        itemIds: JSON.stringify([top.id]),
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      const shareId = res.json().share.id as string;
+      const racing = Object.create(storage) as MediaStorage;
+      let moves = 0;
+      racing.move = async (from, to) => {
+        if (++moves === beforeMove) {
+          await remove(shareId, top.id);
+          await purgeDeletedMedia({ prisma, storage, log: silentLog });
+        }
+        await storage.move(from, to);
+      };
+      return { shareId, racing, moves: () => moves };
+    }
+    const deleteShare = (id: string) => prisma.share.delete({ where: { id } });
+
+    it('A33: READY paylaşım dosyası taşınmadan silinirse taşıma dosyaları geri getirmez', async () => {
+      const { racing, moves } = await deletedBeforeMove(deleteShare);
+      await processShares({ storage: racing });
+      expect(moves()).toBe(3);
+      expect(await files('shares')).toBe(0);
+      expect(await files('copies')).toBe(0);
+      expect(await files('tmp')).toBe(0);
+    });
+
+    it('A33: taşıma yeniden denemede tamamlanırken silinen paylaşımın dosyası da kalmaz', async () => {
+      const { shareId, racing, moves } = await deletedBeforeMove(deleteShare);
+      const broken = Object.create(storage) as MediaStorage;
+      broken.move = () => Promise.reject(Object.assign(new Error('io'), { code: 'EIO' }));
+      await expect(processShares({ storage: broken })).rejects.toBeInstanceOf(StagedMoveFailed);
+      await handleShareProcess(deps({ storage: racing }), { data: { shareId }, retryCount: 1 });
+      expect(moves()).toBe(3);
+      expect(await files('shares')).toBe(0);
+      expect(await files('copies')).toBe(0);
+    });
+
+    it('A33: taşımadan önce yalnız parça kopyası silinirse o gider, paylaşım fotoğrafı kalır', async () => {
+      const { racing } = await deletedBeforeMove((_shareId, itemId) =>
+        prisma.shareItemCopy.deleteMany({ where: { wardrobeItemId: itemId } }),
+      );
+      await processShares({ storage: racing });
+      expect(await files('shares')).toBe(2);
+      expect(await files('copies')).toBe(0);
+    });
+
+    it.each([2, 3])(
+      'A34: paylaşım %i. taşımadan hemen önce silinirse önce ve sonra taşınan dosyalar temizlenir',
+      async (beforeMove) => {
+        const { racing, moves } = await deletedBeforeMove(deleteShare, beforeMove);
+        await processShares({ storage: racing });
+        expect(moves()).toBe(3);
+        expect(await files('shares')).toBe(0);
+        expect(await files('copies')).toBe(0);
+        expect(await files('tmp')).toBe(0);
+      },
+    );
+
+    it('A34: taşımadan sonraki denetim sorgusu hata verirse taşınan dosyalar kalır, iş başarıyla biter', async () => {
+      const top = await readyItem(me, 'TOP');
+      const logId = await wearLog(me.userId, [{ id: top.id, category: 'TOP' }]);
+      const res = await postShare(me.token, {
+        wearLogId: logId,
+        itemIds: JSON.stringify([top.id]),
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      const shareId = res.json().share.id as string;
+      let failed = 0;
+      const failingPrisma = new Proxy(prisma, {
+        get(target, prop) {
+          const value: unknown = Reflect.get(target, prop, target);
+          if (typeof value !== 'function') return value;
+          return (...args: unknown[]): unknown => {
+            const sql = prop === '$queryRaw' ? (args[0] as readonly string[]).join('?') : '';
+            if (sql.includes('storage_key = ANY')) {
+              failed++;
+              return Promise.reject(new Error('baglanti'));
+            }
+            return Reflect.apply(value, target, args);
+          };
+        },
+      });
+      const errors: object[] = [];
+      const log = { ...silentLog, error: (obj: object) => void errors.push(obj) };
+      await processShares({ prisma: failingPrisma, log });
+      expect(failed).toBe(1);
+      expect(errors).toEqual([expect.objectContaining({ reason: 'share_unlinked_check_failed' })]);
+      expect(await files('shares')).toBe(2);
+      expect(await files('copies')).toBe(1);
+      expect(await files('tmp')).toBe(0);
+      expect(await files('uploads')).toBe(0);
+      const share = shareResponseSchema.parse((await getShare(friend.token, shareId)).json()).share;
+      expect(share.status).toBe('READY');
+      expect((await media(friend.token, share.photo!.mediaId, 'large')).statusCode).toBe(200);
+      expect((await media(friend.token, share.items[0]!.copy.mediaId, 'small')).statusCode).toBe(
+        200,
+      );
     });
   });
 });

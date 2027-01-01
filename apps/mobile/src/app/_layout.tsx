@@ -1,7 +1,8 @@
 // Kök yerleşim: sağlayıcılar, açılış (S-01), sürüm kapısı (S-02), "Bağlantı yok" şeridi (S-03).
 //
 // Açılış sırası (akis.md bölüm 2, g2-hesap-8 S-01 notu):
-// 1. Güvenli depodan jeton okunur; etiketsiz kalıcı önbellek atılır (mimari 8.5).
+// 1. iPhone'da yeni kurulumsa güvenli depo okunmadan boşaltılır (S-301). Sonra jeton okunur;
+//    etiketsiz kalıcı önbellek atılır, biten oturumun kalanları silinir (mimari 8.5, S-300).
 // 2. Kalıcı sorgu önbelleği geri yüklenir, `GET /meta` çağrılır. `meta` alınamazsa (bağlantı yok)
 //    beklenmez: oturum varsa önbellekle sekmeler + şerit.
 // 3. Sürüm eskiyse (meta veya `426`) yalnız "Güncelle" ekranı.
@@ -22,6 +23,7 @@ import { AppState, StyleSheet, View } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAccountActions } from '../account/accountActions.ts';
 import { AccountDeletionHost } from '../account/AccountDeletionHost.tsx';
+import { restoreDeletionAttempt } from '../account/deletion.ts';
 import { SignOutDialogHost } from '../account/SignOutDialog.tsx';
 import { onLegalAcceptanceRequired } from '../api/client.ts';
 import { pendingDocumentsOf, useMe } from '../api/me.ts';
@@ -35,6 +37,8 @@ import {
   installUnhandledRejectionHandler,
   setCurrentRouteSegments,
 } from '../errors/clientErrors.ts';
+// Yalnız yan etkisi için: görsel temizleyicisi her açılışta kaydolur (A18 K1).
+import '../media/imageCache.ts';
 import { BlockDialogHost } from '../moderation/BlockDialog.tsx';
 import { markLaunchDone, useLaunchDone } from '../navigation/launch.ts';
 import { connectOnlineManager, useIsOnline } from '../network/online.ts';
@@ -49,9 +53,10 @@ import {
   appQueryClient,
   queryPersister,
 } from '../query/queryClient.ts';
-import { loadSession, onUnauthorized, useSession } from '../session/session.ts';
+import { prepareInstall } from '../session/installMarker.ts';
+import { getSessionState, useSession } from '../session/session.ts';
 import { useSuspension } from '../session/suspension.ts';
-import { ME_QUERY_KEY, initCacheOwner } from '../session/userData.ts';
+import { ME_QUERY_KEY, checkUnsentDeadline, openStoredSession } from '../session/userData.ts';
 import { useTheme } from '../theme/theme.ts';
 import { UpdateRequiredScreen } from '../update/UpdateRequiredScreen.tsx';
 import { connectUploadQueue, uploadQueue } from '../upload/queue.ts';
@@ -70,16 +75,15 @@ const persistOptions = {
 };
 
 async function bootstrap(): Promise<void> {
-  const [session, owner, pending] = await Promise.all([
-    loadSession(),
-    initCacheOwner(),
-    loadPendingVerification(),
-  ]);
+  await prepareInstall();
+  const owner = await openStoredSession(appQueryClient);
+  await restoreDeletionAttempt();
+  const pending = await loadPendingVerification();
   // Kalıcı yükleme kuyruğu güvenli depodaki sahiple açılır; etiketsiz veya başka kullanıcının
-  // kuyruğu silinir (mimari 8.5).
+  // kuyruğu silinir (mimari 8.5). Etiket okunamadıysa kuyruklara dokunulmaz.
   await uploadQueue.load(owner).catch(() => undefined);
   await shareQueue.load(owner).catch(() => undefined);
-  if (session.status !== 'signedIn' && pending !== null) markOpenVerificationOnLaunch();
+  if (getSessionState().status !== 'signedIn' && pending !== null) markOpenVerificationOnLaunch();
 }
 
 export default function RootLayout() {
@@ -137,20 +141,10 @@ function useAppLifecycle(): void {
       focusManager.setFocused(status === 'active');
       // Arka plana geçerken bekleyen önbellek yazması hemen yapılır.
       if (status !== 'active') void queryPersister.flush();
+      else void checkUnsentDeadline(client);
     });
     return () => subscription.remove();
-  }, []);
-
-  // İlk 401: süren sorgular iptal edilir, mutation önbelleği boşaltılır (istekler api/client.ts'te
-  // iptal edilir).
-  useEffect(
-    () =>
-      onUnauthorized(() => {
-        void client.cancelQueries();
-        client.getMutationCache().clear();
-      }),
-    [client],
-  );
+  }, [client]);
 
   useEffect(() => {
     setCurrentRouteSegments(segments);

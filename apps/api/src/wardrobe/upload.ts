@@ -12,7 +12,7 @@ import {
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import sharp, { type Metadata } from 'sharp';
 import type { AppContext } from '../context.ts';
-import { dbErrorSummary } from '../db.ts';
+import { dbErrorSummary, type Tx } from '../db.ts';
 import { ApiError, rateLimitedError, validationError } from '../errors.ts';
 import { isMultipart, readMultipart } from '../http/multipart.ts';
 import { JOBS } from '../jobs/queues.ts';
@@ -29,7 +29,7 @@ import { headerUuid, idempotencyKey, installHash } from './headers.ts';
 import {
   activeItemCount,
   findOwnItem,
-  processingCount,
+  processingLoad,
   toWardrobeItem,
   type ItemRow,
 } from './items.ts';
@@ -74,11 +74,42 @@ export async function rejectProcessingLimit(ctx: AppContext): Promise<never> {
   throw processingLimitError();
 }
 
+/** Günlük 20 başarısız yükleme sınırı (gövdeden önce veya kilit altında). */
+export async function rejectFailureLimit(
+  ctx: AppContext,
+  retryAfterSeconds: number,
+): Promise<never> {
+  await ctx.limiter.recordRejection(RULES.uploadFailedDay.name);
+  throw rateLimitedError(retryAfterSeconds, 'UPLOAD_FAILURE_LIMIT');
+}
+
+export type UploadLimitHit =
+  { kind: 'processing' } | { kind: 'failures'; retryAfterSeconds: number };
+
+/**
+ * Kabul transaction'ında, `users` kilidi altında iki sınır birlikte (8.1 adım 9, 12.3 adım 6). Gövde
+ * 180 sn sürebildiği için gövdeden önceki denetim yetmez. Sıra önemlidir: önce işlenmekte olanlar,
+ * sonra günlük sayaç okunur. Arada başarısız olan kayıt böylece iki kez sayılabilir ama atlanamaz;
+ * günde en çok 19 + 20 = 39 başarısız kayıt sınırı buna dayanır. Sayaç yalnız okunur, kilitlenmez.
+ */
+export async function uploadLimitHit(
+  ctx: Pick<AppContext, 'limiter' | 'jobs'>,
+  tx: Tx,
+  userId: string,
+): Promise<UploadLimitHit | null> {
+  const processing = await processingLoad(ctx, tx, userId);
+  const failures = await ctx.limiter.peek(RULES.uploadFailedDay, userId, tx);
+  if (!failures.allowed) {
+    return { kind: 'failures', retryAfterSeconds: failures.retryAfterSeconds };
+  }
+  return processing >= PROCESSING_MAX ? { kind: 'processing' } : null;
+}
+
 type TxOutcome =
   | { kind: 'created'; itemId: string }
   | { kind: 'existing'; itemId: string }
   | { kind: 'full' }
-  | { kind: 'processing' };
+  | UploadLimitHit;
 
 export async function handleUpload(
   ctx: AppContext,
@@ -103,11 +134,8 @@ export async function handleUpload(
   // 4. Sınırlar.
   await consumeUploadFile(ctx, userId);
   const failures = await ctx.limiter.peek(RULES.uploadFailedDay, userId);
-  if (!failures.allowed) {
-    await ctx.limiter.recordRejection(RULES.uploadFailedDay.name);
-    throw rateLimitedError(failures.retryAfterSeconds, 'UPLOAD_FAILURE_LIMIT');
-  }
-  if ((await processingCount(ctx.prisma, userId)) >= PROCESSING_MAX) {
+  if (!failures.allowed) await rejectFailureLimit(ctx, failures.retryAfterSeconds);
+  if ((await processingLoad(ctx, ctx.prisma, userId)) >= PROCESSING_MAX) {
     await rejectProcessingLimit(ctx);
   }
   const length = declaredLength(request);
@@ -183,7 +211,8 @@ export async function handleUpload(
       throw new ApiError('IMAGE_TOO_LARGE');
     }
 
-    // 9. Transaction: users kilidi → anahtarla yeniden okuma → 300 → 20 → FAILED silme ve ekleme.
+    // 9. Transaction: users kilidi → anahtarla yeniden okuma → 300 → 20 işlenen ve günlük 20
+    // başarısız → FAILED silme ve ekleme.
     const now = ctx.clock.now();
     let result: TxOutcome;
     try {
@@ -197,7 +226,8 @@ export async function handleUpload(
         if ((await activeItemCount(tx, userId)) >= META_LIMITS.wardrobeItems) {
           return { kind: 'full' };
         }
-        if ((await processingCount(tx, userId)) >= PROCESSING_MAX) return { kind: 'processing' };
+        const limited = await uploadLimitHit(ctx, tx, userId);
+        if (limited) return limited;
         if (again) await tx.wardrobeItem.delete({ where: { id: again.id } });
         const item = await tx.wardrobeItem.create({
           data: {
@@ -243,6 +273,8 @@ export async function handleUpload(
         throw wardrobeFullError();
       case 'processing':
         return await rejectProcessingLimit(ctx);
+      case 'failures':
+        return await rejectFailureLimit(ctx, result.retryAfterSeconds);
       case 'created':
         keepFile = true;
         return await sendItem(ctx, reply, userId, result.itemId, 202);

@@ -18,10 +18,14 @@ import type { EmailAccountJob, EmailAlertJob, EmailCodeJob } from './enqueue.ts'
 import { JOBS } from './queues.ts';
 import type { JobDefinition, JobLogger } from './registry.ts';
 
-/** Kişisel veri taşıyan kuyruklar: bekleyen, biten ve başarısız iş en çok 1 saat (A-7). */
+/**
+ * Kişisel veri taşıyan kuyruklar: iş bittikten (veya başarısız olduktan) sonra en çok 1 saat, sırada
+ * beklerken de en çok 1 saat tutulur (A-7). Süreler 50 dk'dır: pg-boss silmeyi bakım turunda yapar,
+ * üstüne en çok ~6 dk eklenir (`BOSS_MAINTENANCE_SEC`). Worker kapalıyken silme yapılmaz.
+ */
 export const PERSONAL_EMAIL_QUEUE = {
-  retentionSeconds: 3600,
-  deleteAfterSeconds: 3600,
+  retentionSeconds: 3000,
+  deleteAfterSeconds: 3000,
   expireInSeconds: 60,
   retryLimit: 3,
   retryDelay: 60,
@@ -50,7 +54,7 @@ export interface EmailJobDeps {
   config: Pick<Config, 'emailDailyLimit' | 'emailDayTz' | 'supportEmail'>;
 }
 
-export type EmailOutcome = 'sent' | 'quota' | 'skipped' | 'rejected';
+export type EmailOutcome = 'sent' | 'quota' | 'skipped' | 'rejected' | 'expired';
 
 async function deliver(
   deps: EmailJobDeps,
@@ -81,10 +85,21 @@ async function deliver(
   }
 }
 
+/**
+ * Süresi geçmiş kod gönderilmez (A30; ör. worker uzun süre kapalı kaldıysa): kota ayrılmaz, iş hatasız
+ * biter. Bitiş anı iş verisindedir ve yeniden denemede değişmez. Okunamayan tarih geçmiş sayılır.
+ */
 export async function handleEmailCode(
   deps: EmailJobDeps,
   data: EmailCodeJob,
 ): Promise<EmailOutcome> {
+  if (!(Date.parse(data.codeExpiresAt) > deps.clock.now().getTime())) {
+    deps.log.warn(
+      { job: JOBS.emailCode, purpose: data.purpose, reason: 'code_expired' },
+      'Kodun süresi geçmiş; e-posta gönderilmedi',
+    );
+    return 'expired';
+  }
   return deliver(
     deps,
     JOBS.emailCode,

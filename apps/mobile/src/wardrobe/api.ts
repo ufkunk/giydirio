@@ -182,7 +182,11 @@ export async function duplicateCheck(sourceHashes: readonly string[]): Promise<s
     body: { sourceHashes },
   });
   const existing = isRecord(value) ? value.existing : undefined;
-  return Array.isArray(existing)
-    ? existing.filter((hash): hash is string => typeof hash === 'string')
-    : [];
+  // Boş gövde de JSON olarak okunamayan yanıttır (`JSON.parse` hatasıyla aynı tür).
+  if (value === undefined) throw new SyntaxError('Boş yanıt.');
+  // Bozuk yanıt "eşleşme yok" sayılmaz: fotoğraf sorusuz yüklenirdi.
+  if (!Array.isArray(existing) || !existing.every((hash) => typeof hash === 'string')) {
+    throw new Error('Beklenmeyen yanıt.');
+  }
+  return existing as string[];
 }

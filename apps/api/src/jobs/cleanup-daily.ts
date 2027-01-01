@@ -5,11 +5,12 @@
 import { deleteAccountTx } from '../account/deletion.ts';
 import type { AppConfig } from '../context.ts';
 import { Prisma, type PrismaClient } from '../db.ts';
+import { errorLogFields } from '../errors.ts';
 import { DAY_MS, utcDay, type Clock } from '../lib/clock.ts';
 import { withTx } from '../lib/tx.ts';
 import { sampleAccountSql } from '../social/access.ts';
 import { JOBS } from './queues.ts';
-import type { JobDefinition, JobLogger } from './registry.ts';
+import type { JobDefinition, JobLogger, OnRecordError } from './registry.ts';
 
 export type DeletionKeys = Pick<AppConfig, 'ipHmacKey' | 'codeHmacKey' | 'emailBlockHmacKey'>;
 
@@ -46,6 +47,7 @@ export async function deleteOrphanSampleAccounts(
   keys: DeletionKeys,
   now: Date,
   deleteTx: typeof deleteAccountTx = deleteAccountTx,
+  onError?: OnRecordError,
 ): Promise<{ deleted: number; failed: number }> {
   const candidates = await prisma.$queryRaw<{ id: string }[]>`
     SELECT u.id FROM users u WHERE ${orphanSampleSql(Prisma.sql`u`)}
@@ -63,8 +65,9 @@ export async function deleteOrphanSampleAccounts(
         return deleteTx(tx, keys, id, now);
       });
       if (done) deleted++;
-    } catch {
+    } catch (err) {
       failed++;
+      onError?.(err);
     }
   }
   return { deleted, failed };
@@ -116,11 +119,18 @@ export async function runCleanupDaily(deps: CleanupDailyDeps): Promise<Record<st
   const dayAgo = (days: number) => utcDay(ago(days));
   const failures: string[] = [];
   const counts: Record<string, number> = {};
+  const stepFailed = (name: string, err: unknown) => {
+    deps.log.error(
+      { job: JOBS.cleanupDaily, step: name, err: errorLogFields(err) },
+      'Temizlik adımı başarısız',
+    );
+    failures.push(name);
+  };
   const step = async (name: string, table: string, where: Prisma.Sql) => {
     try {
       counts[name] = await deleteInChunks(deps.prisma, table, where);
-    } catch {
-      failures.push(name);
+    } catch (err) {
+      stepFailed(name, err);
     }
   };
 
@@ -202,19 +212,31 @@ export async function runCleanupDaily(deps: CleanupDailyDeps): Promise<Record<st
   );
 
   try {
+    const orphanErrors: unknown[] = [];
     const orphans = await deleteOrphanSampleAccounts(
       deps.prisma,
       deps.keys,
       now,
       deps.deleteAccount,
+      (err) => orphanErrors.push(err),
     );
     counts.orphan_sample_accounts = orphans.deleted;
     if (orphans.failed > 0) {
       counts.orphan_sample_accounts_failed = orphans.failed;
+      // Tek satır: ilk hatanın türü ve hatalı hesap sayısı (A30); kimlik loglanmaz.
+      deps.log.error(
+        {
+          job: JOBS.cleanupDaily,
+          step: 'orphan_sample_accounts',
+          records: orphans.failed,
+          err: errorLogFields(orphanErrors[0]),
+        },
+        'Temizlik adımında işlenemeyen kayıt var',
+      );
       failures.push('orphan_sample_accounts');
     }
-  } catch {
-    failures.push('orphan_sample_accounts');
+  } catch (err) {
+    stepFailed('orphan_sample_accounts', err);
   }
 
   deps.log.info(counts, 'Günlük temizlik bitti');

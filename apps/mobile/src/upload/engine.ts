@@ -3,40 +3,51 @@
 //
 // Kurallar:
 // - Kuyruk diske sahibinin kimliğiyle (`Me.id`) yazılır. Açılışta etiket güvenli depodaki önbellek
-//   sahibiyle uyuşmazsa (veya etiket yoksa) kuyruk ve yerel kopyalar silinir. Çıkışta ve `401`
-//   sonrası FARKLI kullanıcı girişinde `clear()` çalışır (session/userData.ts temizleyicisi); aynı
-//   kullanıcı girerse kuyruk kaldığı yerden sürer. Kuyruk yalnız oturum sahibi kuyruğun sahibiyse
+//   sahibiyle uyuşmazsa (veya etiket yoksa) kuyruk ve yerel kopyalar silinir. Çıkışta, `401`
+//   sonrası FARKLI kullanıcı girişinde ve düşen oturumun 7 günü dolunca `clear()` çalışır
+//   (session/userData.ts temizleyicisi); aynı kullanıcı girerse kuyruk kaldığı yerden sürer. Kuyruk yalnız oturum sahibi kuyruğun sahibiyse
 //   gönderir: önceki kişinin fotoğrafı yeni hesaba asla gitmez.
 // - Aynı anda en çok 2 yükleme; her fotoğraf ayrı istek, aynı `Idempotency-Key` ile yeniden denenir.
 // - Bağlantı yoksa beklenir ("Yüklenemedi" olmaz); bağlantı gelince sürer.
 // - `429 RATE_LIMITED` / `UPLOAD_PROCESSING_LIMIT`: `Retry-After` (yoksa 30 sn) beklenir, aynı
-//   anahtarla sürer. `429 UPLOAD_FAILURE_LIMIT`, `503 UPLOADS_PAUSED`, `409 WARDROBE_FULL`: kuyruk
-//   durur, kalanlar "Yüklenemedi" listesine alınır. `413`/`422`: dosya adıyla "Eklenmedi".
+//   anahtarla sürer; kopya denetiminin `429`'u da kuyruğu aynı süre bekletir. Yeni bekleme, süren
+//   daha uzun beklemeyi kısaltmaz (`pauseFor`).
+// - `429 UPLOAD_FAILURE_LIMIT`, `503 UPLOADS_PAUSED`, `409 WARDROBE_FULL`: kuyruk
+//   durur, kalanlar "Yüklenemedi" listesine alınır; o sırada süren istek sonradan beklemeli bir hata
+//   alırsa (`hold`) veya kopya kararı kuyruk durmuşken verilirse o satır da. `413`/`422`: dosya
+//   adıyla "Eklenmedi".
+// - `403 LEGAL_ACCEPTANCE_REQUIRED` / `426` (yükleme, kopya denetimi, yoklama): satır ve fotoğraf
+//   durur, kuyruk ağa çıkmaz (api/queueGate.ts). Sözleşme kabul edilince, uygulama öne gelince ya da
+//   (güncellemeden sonra) yeniden açılınca aynı anahtarla kendiliğinden sürer (`gateHeld`).
+// - Kopya denetimi sunucu hatası (`5xx`, bekleme dışındaki `4xx`, geçersiz yanıt) alırsa denetlenen
+//   satırlar "Yüklenemedi" olur, kuyruk durmaz; yeniden deneme önce denetler (rev. 16.42). Kuyruğa
+//   daha önce eklenmiş aynı içerik de kopyadır (`earlierCopyIds`).
 // - Kabul edilen parça `READY` olana kadar `ids` ile yoklanır; worker `FAILED` yaparsa satır
 //   "Yüklenemedi" olur ve yerel kopya yeniden deneme için durur.
 // - Uygulama tamamen kapanıp açılınca gönderilmemiş satırlar "Yüklenemedi" listesinde yeniden
-//   denenebilir görünür (requirements "Arka plan ve kilit ekranı").
+//   denenebilir görünür (requirements "Arka plan ve kilit ekranı"); kapıda bekleyenler hariç.
+// - Kayıt okunamazsa (disk hatası) yokluk sayılmaz: dosyalara dokunulmaz, üzerine yazılmaz; okuma öne
+//   gelişte, bağlantıda ve yeni seçimde yinelenir, arada eklenen satırlar okunan kayda katılır.
 // - M3b (telefonda arka plan temizleme) takılma yeri: `onReady` — bugün yerel kopya silinir.
 import type { WardrobeItem } from '@kombin/contract';
 import { ApiError, NetworkError } from '../api/errors.ts';
+import { QueueGate, isGateError } from '../api/queueGate.ts';
 import type { KeyValueStorage } from '../query/persister.ts';
+import { localFileName, relocateFile } from './localFile.ts';
 import {
   EMPTY_QUEUE,
   type FailureKind,
   type PreparedPhoto,
   type QueueData,
   type QueueEntry,
+  type QueueReadState,
+  type QueueStop,
   type RejectedEntry,
   type StoredQueue,
 } from './types.ts';
 
 export const UPLOAD_QUEUE_STORAGE_KEY = 'kombin.upload-queue';
 
-/** Yolun son parçası (`<id>.jpg`); sorgu ve parça ekleri atılır. */
-export function uploadFileName(uri: string): string {
-  const path = uri.split(/[?#]/)[0] ?? uri;
-  return path.replace(/\/+$/, '').split('/').pop() ?? path;
-}
 export const MAX_CONCURRENT_UPLOADS = 2;
 export const POLL_INTERVAL_MS = 5_000;
 export const NETWORK_BACKOFF_MS = 5_000;
@@ -54,6 +65,8 @@ export interface EngineDeps {
   duplicateCheck(hashes: readonly string[]): Promise<string[]>;
   fetchItems(ids: readonly string[]): Promise<WardrobeItem[]>;
   deleteItem(id: string): Promise<void>;
+  /** Kopyanın dosya adından bugünkü tam yolu (kayıttaki yol eskimiş olabilir, localFile.ts). */
+  locateFile(fileName: string): string;
   fileExists(uri: string): boolean;
   deleteFile(uri: string): void;
   /** Kuyruğun bütün yerel dosyalarını siler (sahipsiz kalanlar dahil). */
@@ -64,6 +77,23 @@ export interface EngineDeps {
   deleteTempFiles?(): void;
   /** Sunucuda gardırop değişti (gardırop sorgularını yenile). */
   onServerChange(): void;
+}
+
+/** Kopya denetiminin `429` yanıtında beklenecek süre; başka hatada `null`. */
+export function rateLimitWaitMs(error: unknown): number | null {
+  if (!(error instanceof ApiError) || error.status !== 429) return null;
+  return (error.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS) * 1000;
+}
+
+/**
+ * Kopya denetiminde satırı sırada bekleten hatalar (`429` ve kapı ayrıca ele alınır): ağ hatası,
+ * zaman aşımı, oturumun düşmesi (`401` ya da kesilen istek) ve JSON olarak okunamayan `200` (ör. otel
+ * Wi-Fi giriş sayfası). Diğerleri, okunan ama bozuk `200` dahil, sunucu hatasıdır.
+ */
+function isCheckWaitError(error: unknown): boolean {
+  if (error instanceof ApiError) return error.status === 401;
+  if (error instanceof NetworkError) return true;
+  return isRecord(error) && (error.name === 'AbortError' || error.name === 'SyntaxError');
 }
 
 export type RemoveResult = 'removed' | 'offline' | 'error';
@@ -80,9 +110,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Durmuş kuyrukta gönderilemeyen satırın "Yüklenemedi" nedeni. */
+function stoppedFailure(stop: QueueStop | null): FailureKind {
+  return stop?.code === 'WARDROBE_FULL' ? 'full' : 'retry';
+}
+
+/** Süresi dolmuş günlük sınır durma sayılmaz. */
+function unexpired(stop: QueueStop | null, now: number): QueueStop | null {
+  return stop?.code === 'UPLOAD_FAILURE_LIMIT' && stop.reopenAt <= now ? null : stop;
+}
+
 export class UploadEngine {
   private data: QueueData = EMPTY_QUEUE;
   private owner: string | null = null;
+  /** `ready` değilken klasördeki hangi dosyaların kuyruğa ait olduğu bilinmez, kayda yazılmaz. */
+  private readState: QueueReadState = 'reading';
+  /** Yalnız son başlatılan okumanın sonucu işlenir. */
+  private readRun = 0;
+  /** Yasal kabul ya da sürüm kapısı: `resume()`'a kadar istek gitmez. */
+  private readonly gate = new QueueGate();
   private readonly listeners = new Set<() => void>();
   private pauseUntil = 0;
   private inFlight = 0;
@@ -93,6 +139,8 @@ export class UploadEngine {
   /** Günlük sınırın açılış zamanı: geri çekilme zamanlayıcısından ayrıdır, onu ezmez (K-1). */
   private reopenTimer: ReturnType<typeof setTimeout> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  /** Silinmesi gereken kayıt silinemedi, diskte duruyor: yeniden okunmaz, `resume()` yine dener. */
+  private staleRecord = false;
   /** `clear()` her çağrıda artar: eski kuşağın süren isteklerinin sonucu yok sayılır. */
   private generation = 0;
 
@@ -109,6 +157,16 @@ export class UploadEngine {
 
   getOwner(): string | null {
     return this.owner;
+  }
+
+  isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  getReadState = (): QueueReadState => this.readState;
+
+  private get loaded(): boolean {
+    return this.readState === 'ready';
   }
 
   /** Izgaradaki `FAILED` parça için kuyruk satırı (`clientUploadId` = `Idempotency-Key`). */
@@ -136,17 +194,57 @@ export class UploadEngine {
   /**
    * Açılışta bir kez, kalıcı önbellek sahibi okunduktan sonra (`owner` = güvenli depodaki etiket).
    * Etiket yoksa veya kayıttaki sahip farklıysa kayıt ve yerel kopyalar silinir.
+   * Etiket okunamadıysa (`undefined`) kayda ve dosyalara dokunulmaz; aynı kişi girince yüklenir.
    */
-  async load(owner: string | null): Promise<void> {
+  async load(owner: string | null | undefined): Promise<void> {
+    if (owner === undefined) {
+      this.readRun += 1;
+      this.forget();
+      return;
+    }
+    await this.read(owner, true);
+  }
+
+  /** Kayıt okunamadı: diskte ne olduğu bilinmiyor. */
+  private forget(): void {
+    this.readState = 'unreadable';
+    this.owner = null;
+    this.data = EMPTY_QUEUE;
+    this.emit();
+  }
+
+  /** Açılışta okunamamış kaydı yeniden okur. */
+  private async reload(): Promise<void> {
+    const owner = this.deps.sessionOwner();
+    if (owner === null) return;
+    await this.read(owner, false);
+    if (this.loaded) this.schedulePoll(0);
+  }
+
+  /**
+   * `cleanup`: kayıtsız dosyalar da silinir. Uygulama kullanılırken yinelenen okumada silinmez:
+   * klasörde o sırada hazırlanan, kuyruğa verilmemiş seçim olabilir.
+   */
+  private async read(owner: string | null, cleanup: boolean): Promise<void> {
     const generation = this.generation;
+    this.readRun += 1;
+    const run = this.readRun;
+    const current = () => generation === this.generation && run === this.readRun;
     let stored: StoredQueue | null = null;
     let raw: string | null;
     try {
       raw = await this.deps.storage.getItem(UPLOAD_QUEUE_STORAGE_KEY);
     } catch {
-      raw = null;
+      if (!current()) return;
+      if (this.loaded) this.forget();
+      else if (this.readState === 'reading') {
+        // İlk okuma: o sırada eklenen satırlar bellekte kalır.
+        this.readState = 'unreadable';
+        this.emit();
+      }
+      return;
     }
-    if (raw !== null) {
+    if (raw !== null && !this.staleRecord) {
       try {
         const parsed = JSON.parse(raw) as unknown;
         if (
@@ -154,7 +252,8 @@ export class UploadEngine {
           parsed.version === 1 &&
           typeof parsed.owner === 'string' &&
           isRecord(parsed.data) &&
-          Array.isArray(parsed.data.entries)
+          Array.isArray(parsed.data.entries) &&
+          parsed.data.entries.every(isRecord)
         ) {
           stored = parsed as unknown as StoredQueue;
         }
@@ -162,59 +261,74 @@ export class UploadEngine {
         stored = null;
       }
     }
-    if (generation !== this.generation) return;
+    if (!current()) return;
+    // Kayıt okunamazken eklenen satırlar yalnız bellektedir.
+    const held = this.loaded || this.owner !== owner ? [] : this.data.entries;
+    this.readState = 'ready';
+    this.owner = owner;
+    const records = (stored?.data.entries ?? []).map((entry) =>
+      relocateFile(entry, (name) => this.deps.locateFile(name)),
+    );
 
     if (stored === null || owner === null || stored.owner !== owner) {
       // Etiketsiz, okunamayan veya başka kullanıcının kuyruğu: "farklı kullanıcı" gibi silinir.
       // Kayıt hiç yoksa da klasör boşaltılır (kayıt yazılmadan kapanmış uygulamanın sahipsiz kopyaları).
-      for (const entry of stored?.data.entries ?? []) this.safeDeleteFile(entry.fileUri);
-      this.safeDeleteAllFiles();
-      if (raw !== null) {
-        await this.deps.storage.removeItem(UPLOAD_QUEUE_STORAGE_KEY).catch(() => undefined);
+      for (const entry of records) this.safeDeleteFile(entry.fileUri);
+      if (held.length > 0) {
+        if (cleanup) this.pruneFiles();
+        this.persist();
+        this.emit();
+        this.pump();
+        return;
       }
-      this.owner = owner;
+      if (cleanup) this.safeDeleteAllFiles();
       this.data = EMPTY_QUEUE;
       this.emit();
+      if (raw !== null) await this.removeRecord();
       return;
     }
 
-    this.owner = owner;
-    // Aynı sahip: kayıtta olmayan kopyalar (hazırlanırken kapanan uygulama) ve seçici ara dosyaları
-    // silinir (Kugisaki M3a K-2, Ö-2).
-    // Dosya adıyla (`<id>.jpg`) karşılaştırılır: iOS aynı dosyayı `/private/var` ↔ `/var`,
-    // `file:///` ↔ `file:/` biçimleriyle verebilir; tam yol karşılaştırması kuyruğun kendi
-    // kopyalarını silerdi (Kugisaki M3a 2. tur madde 1).
-    const referenced = new Set(
-      stored.data.entries.flatMap((entry) =>
-        entry.fileUri === null ? [] : [uploadFileName(entry.fileUri)],
-      ),
-    );
-    try {
-      for (const uri of this.deps.listFiles?.() ?? []) {
-        if (!referenced.has(uploadFileName(uri))) this.safeDeleteFile(uri);
-      }
-      this.deps.deleteTempFiles?.();
-    } catch {
-      // Klasör okunamazsa sonraki açılışta yeniden denenir.
-    }
     const now = this.deps.now();
     let unseen = stored.data.unseenFailures === true;
-    const entries = stored.data.entries.map((entry): QueueEntry => {
+    // Durmuş kuyrukta satır sırada bırakılmaz: kendiliğinden gönderilemezdi.
+    // Kayıt geç okunduysa (`held`) geçerli durma bellektekidir.
+    const stop = unexpired(stored.data.stop, now);
+    const activeStop = held.length > 0 ? unexpired(this.data.stop, now) : stop;
+    const gateHeld = stored.data.gateHeld === true && stop === null && activeStop === null;
+    const entries = records.map((entry): QueueEntry => {
       if (entry.state === 'queued' || entry.state === 'uploading' || entry.state === 'waiting') {
+        if (gateHeld) return { ...entry, state: 'queued', waitReason: null };
         // Uygulama kapandı: gönderilmemişler "Yüklenemedi" listesinde yeniden denenebilir.
         unseen = true;
-        return { ...entry, state: 'failed', failure: 'retry', waitReason: null };
+        return {
+          ...entry,
+          state: 'failed',
+          failure: stoppedFailure(activeStop),
+          waitReason: null,
+        };
       }
       return entry;
     });
-    const stop = stored.data.stop;
-    this.data = {
-      ...EMPTY_QUEUE,
-      ...stored.data,
-      entries,
-      stop: stop?.code === 'UPLOAD_FAILURE_LIMIT' && stop.reopenAt <= now ? null : stop,
-      unseenFailures: unseen,
-    };
+    if (held.length > 0) {
+      // İlerleme, sonuç listeleri ve durma nedeni yeni seçiminkidir; sınır sürüyorsa sunucu söyler.
+      this.data = {
+        ...this.data,
+        entries: [...entries, ...held],
+        unseenFailures: unseen || this.data.unseenFailures,
+        gateHeld: gateHeld || this.data.gateHeld === true,
+      };
+    } else {
+      this.data = {
+        ...EMPTY_QUEUE,
+        ...stored.data,
+        entries,
+        stop,
+        unseenFailures: unseen,
+        gateHeld,
+      };
+    }
+    // Hazırlanırken kapanan uygulamanın kopyaları (Kugisaki M3a K-2, Ö-2).
+    if (cleanup) this.pruneFiles();
     const loadedStop = this.data.stop;
     if (loadedStop?.code === 'UPLOAD_FAILURE_LIMIT') this.scheduleReopen(loadedStop.reopenAt);
     this.persist();
@@ -222,26 +336,54 @@ export class UploadEngine {
     this.pump();
   }
 
-  /** Çıkış, hesap silme ve farklı kullanıcı girişi (session/userData.ts temizleyicisi). */
+  /**
+   * Kayıttaki satırlara ait olmayan kopyaları ve seçici ara dosyalarını siler. Kuyruk henüz
+   * yüklenmediyse hangi kopyaların ona ait olduğu bilinmez, dokunulmaz.
+   */
+  pruneFiles(): void {
+    if (!this.loaded) return;
+    // Dosya adıyla (`<id>.jpg`) karşılaştırılır: iOS aynı dosyayı `/private/var` ↔ `/var`,
+    // `file:///` ↔ `file:/` biçimleriyle verebilir; tam yol karşılaştırması kuyruğun kendi
+    // kopyalarını silerdi (Kugisaki M3a 2. tur madde 1).
+    const referenced = new Set(
+      this.data.entries.flatMap((entry) =>
+        entry.fileUri === null ? [] : [localFileName(entry.fileUri)],
+      ),
+    );
+    try {
+      for (const uri of this.deps.listFiles?.() ?? []) {
+        if (!referenced.has(localFileName(uri))) this.safeDeleteFile(uri);
+      }
+      this.deps.deleteTempFiles?.();
+    } catch {
+      // Klasör okunamazsa sonraki açılışta yeniden denenir.
+    }
+  }
+
+  /** Çıkış, hesap silme, farklı kullanıcı girişi, 7 günün dolması (session/userData.ts). */
   async clear(): Promise<void> {
     this.generation += 1;
     this.stopTimers();
     const entries = this.data.entries;
     this.data = EMPTY_QUEUE;
     this.owner = null;
+    this.readState = 'ready';
+    this.gate.open();
     this.inFlight = 0;
     this.checking = false;
     this.polling = false;
     this.pauseUntil = 0;
     for (const entry of entries) this.safeDeleteFile(entry.fileUri);
     this.safeDeleteAllFiles();
-    await this.writeChain;
-    await this.deps.storage.removeItem(UPLOAD_QUEUE_STORAGE_KEY).catch(() => undefined);
+    await this.removeRecord();
     this.emit();
   }
 
-  /** Bağlantı geldi, uygulama öne geldi veya oturum açıldı. */
+  /** Bağlantı geldi, uygulama öne geldi, oturum açıldı veya sözleşme kabul edildi. */
   resume(): void {
+    this.gate.open();
+    if (!this.loaded) void this.reload();
+    this.retryRemoval();
     this.pump();
     this.schedulePoll(0);
   }
@@ -256,6 +398,8 @@ export class UploadEngine {
       rejected?: readonly RejectedEntry[];
       fullRejected?: readonly RejectedEntry[];
       batchLimitNotice?: boolean;
+      /** Seçim sırasındaki kopya denetimi `429` aldı: kuyruk bu kadar bekler. */
+      waitMs?: number | null;
     },
   ): void {
     const sessionOwner = this.deps.sessionOwner();
@@ -303,8 +447,12 @@ export class UploadEngine {
           : [...(options.fullRejected ?? [])],
         batchLimitNotice: (active && data.batchLimitNotice) || options.batchLimitNotice === true,
         unseenFailures: limitActive ? true : data.unseenFailures,
+        gateHeld: active && data.gateHeld === true,
       };
     });
+    this.reopenGate();
+    if (options.waitMs != null) this.pauseFor(options.waitMs);
+    if (!this.loaded) void this.reload();
     this.pump();
   }
 
@@ -362,11 +510,23 @@ export class UploadEngine {
     return 'removed';
   }
 
-  /** Bağlantısız seçimin kopya kararı: "Ekleme" satırı kaldırır, "Yine de ekle" sıraya alır. */
+  /**
+   * Bağlantısız seçimin kopya kararı: "Ekleme" satırı kaldırır, "Yine de ekle" sıraya alır. Kuyruk
+   * durmuşsa satır "Yüklenemedi"ye alınır; karar satırda kalır (`duplicateChecked`), yeniden
+   * denemede kopya sorusu tekrar çıkmaz.
+   */
   resolveDuplicates(decisions: Readonly<Record<string, 'skip' | 'add'>>): void {
     const skip = Object.keys(decisions).filter((id) => decisions[id] === 'skip');
     const add = new Set(Object.keys(decisions).filter((id) => decisions[id] === 'add'));
     if (skip.length > 0) this.dropEntries(skip);
+    const stop = this.currentStop();
+    if (stop !== null) {
+      const ids = this.data.entries
+        .filter((entry) => add.has(entry.id) && entry.state === 'duplicate')
+        .map((entry) => entry.id);
+      if (ids.length > 0) this.failEntries(ids, stoppedFailure(stop));
+      return;
+    }
     this.update((data) => ({
       ...data,
       entries: data.entries.map((entry) =>
@@ -408,15 +568,55 @@ export class UploadEngine {
     ).length;
   }
 
-  /** Telefonda sırada bekleyen özetler (ön denetimde kopya sayılır). */
+  /** Telefondaki kuyrukta bekleyen özetler (ön denetimde kopya sayılır). */
   queuedHashes(): Set<string> {
-    return new Set(this.data.entries.map((entry) => entry.sourceHash));
+    return new Set(
+      this.data.entries
+        .filter((entry) => this.countsAsCopy(entry))
+        .map((entry) => entry.sourceHash),
+    );
   }
 
   // ---------- İç işleyiş ----------
 
+  /** Fotoğrafı telefonda kalmamış "Yüklenemedi" satırı yeniden gönderilemez, kopya sayılmaz. */
+  private countsAsCopy(entry: QueueEntry): boolean {
+    return entry.state !== 'failed' || this.hasLocalFile(entry);
+  }
+
+  /** Aynı içeriği kuyruğa daha önce eklenmiş satırlar (kuyruk ekleme sırasındadır). */
+  private earlierCopyIds(): Set<string> {
+    const seen = new Set<string>();
+    const copies = new Set<string>();
+    for (const entry of this.data.entries) {
+      if (seen.has(entry.sourceHash)) copies.add(entry.id);
+      else if (this.countsAsCopy(entry)) seen.add(entry.sourceHash);
+    }
+    return copies;
+  }
+
+  /** Kişinin yeni seçimi ya da "Tekrar dene"si kapıyı bir kez daha yoklar. */
+  private reopenGate(): void {
+    const wasClosed = this.gate.isClosed;
+    this.gate.open();
+    if (wasClosed) this.schedulePoll(0);
+  }
+
+  /** Kapı yanıtı: kuyruk bekler ve bu, uygulama kapanıp açılınca da bilinir. */
+  private holdAtGate(ticket: number): void {
+    this.gate.close(ticket);
+    if (this.data.gateHeld !== true) this.update((data) => ({ ...data, gateHeld: true }));
+  }
+
+  /** Sunucu isteği kabul etti: kapı kalkmış. */
+  private passedGate(): void {
+    if (this.data.gateHeld !== true || this.gate.isClosed) return;
+    this.update((data) => ({ ...data, gateHeld: false }));
+  }
+
   private canSend(): boolean {
     return (
+      !this.gate.isClosed &&
       this.owner !== null &&
       this.deps.sessionOwner() === this.owner &&
       this.deps.isOnline() &&
@@ -424,7 +624,15 @@ export class UploadEngine {
     );
   }
 
+  /** Geçerli durma; süresi dolmuş günlük sınır görüldüğü anda kalkar. */
+  private currentStop(): QueueStop | null {
+    const stop = unexpired(this.data.stop, this.deps.now());
+    if (stop !== this.data.stop) this.update((data) => ({ ...data, stop }));
+    return stop;
+  }
+
   private pump(): void {
+    this.currentStop();
     if (!this.canSend()) return;
     const now = this.deps.now();
     if (now < this.pauseUntil) {
@@ -461,26 +669,42 @@ export class UploadEngine {
 
   private async runDuplicateCheck(entries: readonly QueueEntry[]): Promise<void> {
     const generation = this.generation;
+    const ticket = this.gate.ticket();
     this.checking = true;
     const hashes = [...new Set(entries.map((entry) => entry.sourceHash))].slice(0, 50);
+    const checked = new Set(
+      entries.filter((entry) => hashes.includes(entry.sourceHash)).map((entry) => entry.id),
+    );
+    // Önceki satır denetim sürerken yüklenip kuyruktan kalkabilir: istek anındaki eşleşme de sayılır.
+    const copiesAtSend = this.earlierCopyIds();
     try {
       const existing = new Set(await this.deps.duplicateCheck(hashes));
       if (generation !== this.generation) return;
-      const checked = new Set(
-        entries.filter((entry) => hashes.includes(entry.sourceHash)).map((entry) => entry.id),
-      );
+      this.passedGate();
+      const copiesNow = this.earlierCopyIds();
       this.update((data) => ({
         ...data,
         entries: data.entries.map((entry) => {
           if (!checked.has(entry.id) || entry.state !== 'queued') return entry;
-          return existing.has(entry.sourceHash)
+          return existing.has(entry.sourceHash) ||
+            copiesAtSend.has(entry.id) ||
+            copiesNow.has(entry.id)
             ? { ...entry, state: 'duplicate', duplicateChecked: true }
             : { ...entry, duplicateChecked: true };
         }),
       }));
-    } catch {
+    } catch (error) {
       if (generation !== this.generation) return;
-      this.backoffAfter();
+      const waitMs = rateLimitWaitMs(error);
+      if (isGateError(error)) this.holdAtGate(ticket);
+      else if (waitMs !== null) this.pauseFor(waitMs);
+      else if (isCheckWaitError(error)) this.backoffAfter();
+      else {
+        const ids = this.data.entries
+          .filter((entry) => checked.has(entry.id) && entry.state === 'queued')
+          .map((entry) => entry.id);
+        if (ids.length > 0) this.failEntries(ids, 'retry');
+      }
     } finally {
       if (generation === this.generation) {
         this.checking = false;
@@ -491,15 +715,17 @@ export class UploadEngine {
 
   private async start(entry: QueueEntry): Promise<void> {
     const generation = this.generation;
+    const ticket = this.gate.ticket();
     this.inFlight += 1;
     this.patch(entry.id, { state: 'uploading', waitReason: null });
     try {
       const item = await this.deps.upload(entry);
       if (generation !== this.generation) return;
+      this.passedGate();
       this.accepted(entry.id, item);
     } catch (error) {
       if (generation !== this.generation) return;
-      this.uploadFailed(entry.id, error);
+      this.uploadFailed(entry.id, error, ticket);
     } finally {
       if (generation === this.generation) {
         this.inFlight -= 1;
@@ -523,21 +749,25 @@ export class UploadEngine {
     this.schedulePoll(POLL_INTERVAL_MS);
   }
 
-  private uploadFailed(id: string, error: unknown): void {
+  private uploadFailed(id: string, error: unknown, ticket: number): void {
+    if (isGateError(error)) {
+      this.hold(id, { state: 'queued' });
+      this.holdAtGate(ticket);
+      return;
+    }
     if (error instanceof ApiError) {
       const retryAfterMs = (error.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS) * 1000;
       if (error.status === 401) {
         // Oturum düştü: satır sırada kalır; aynı kullanıcı yeniden girince sürer.
-        this.patch(id, { state: 'queued' });
+        this.hold(id, { state: 'queued' });
         return;
       }
       if (error.code === 'RATE_LIMITED' || error.code === 'UPLOAD_PROCESSING_LIMIT') {
-        this.patch(id, {
+        this.hold(id, {
           state: 'waiting',
           waitReason: error.code === 'RATE_LIMITED' ? 'rate' : 'processing',
         });
-        this.pauseUntil = this.deps.now() + retryAfterMs;
-        this.scheduleWake(retryAfterMs);
+        this.pauseFor(retryAfterMs);
         return;
       }
       if (error.code === 'UPLOAD_FAILURE_LIMIT') {
@@ -568,14 +798,30 @@ export class UploadEngine {
     }
     // Ağ hatası (bağlantı koptu, zaman aşımı, uygulama arka plandayken kesilen istek): satır sırada
     // kalır; bağlantı varsa kısa bir beklemeden sonra aynı anahtarla yeniden denenir.
-    this.patch(id, { state: 'queued' });
+    this.hold(id, { state: 'queued' });
     this.backoffAfter();
+  }
+
+  /**
+   * Satır kendiliğinden sürmek üzere bekletilir. Kuyruk bu istek sürerken durduysa bekleyen satırı
+   * gönderecek kimse yoktur: `stopQueue`'nun sıradakilere yaptığı gibi "Yüklenemedi"ye alınır.
+   */
+  private hold(id: string, waiting: Partial<QueueEntry>): void {
+    const stop = this.currentStop();
+    if (stop === null) this.patch(id, waiting);
+    else this.failEntries([id], stoppedFailure(stop));
   }
 
   private backoffAfter(): void {
     if (!this.deps.isOnline()) return;
-    this.pauseUntil = this.deps.now() + NETWORK_BACKOFF_MS;
-    this.scheduleWake(NETWORK_BACKOFF_MS);
+    this.pauseFor(NETWORK_BACKOFF_MS);
+  }
+
+  /** Kuyruk en az bu kadar bekler; süren daha uzun bekleme kısalmaz. */
+  private pauseFor(ms: number): void {
+    const now = this.deps.now();
+    this.pauseUntil = Math.max(this.pauseUntil, now + ms);
+    this.scheduleWake(this.pauseUntil - now);
   }
 
   private stopQueue(stop: NonNullable<QueueData['stop']>, kind: FailureKind, id: string): void {
@@ -619,15 +865,18 @@ export class UploadEngine {
     return true;
   }
 
+  /**
+   * `duplicateChecked` korunur: denetimi hiç yapılmamış satır gönderilmeden önce denetlenir, "Yine de
+   * ekle" kararı verilmiş satıra soru yeniden sorulmaz.
+   */
   private requeue(ids: readonly string[]): void {
     if (ids.length === 0) return;
+    this.reopenGate();
     const set = new Set(ids);
     this.update((data) => ({
       ...data,
       entries: data.entries.map((entry) =>
-        set.has(entry.id)
-          ? { ...entry, state: 'queued', failure: null, waitReason: null, duplicateChecked: true }
-          : entry,
+        set.has(entry.id) ? { ...entry, state: 'queued', failure: null, waitReason: null } : entry,
       ),
     }));
     this.pump();
@@ -718,14 +967,18 @@ export class UploadEngine {
     if (this.owner === null || this.deps.sessionOwner() !== this.owner || !this.deps.isOnline()) {
       return;
     }
+    if (this.gate.isClosed) return;
     const generation = this.generation;
+    const ticket = this.gate.ticket();
     this.polling = true;
     try {
       const items = await this.deps.fetchItems(ids);
       if (generation !== this.generation) return;
+      this.passedGate();
       this.applyServerItems(items, ids);
-    } catch {
-      // Bir sonraki yoklamada yeniden denenir.
+    } catch (error) {
+      if (generation === this.generation && isGateError(error)) this.holdAtGate(ticket);
+      // Diğer hatalar: bir sonraki yoklamada yeniden denenir.
     } finally {
       if (generation === this.generation) {
         this.polling = false;
@@ -784,15 +1037,48 @@ export class UploadEngine {
 
   private persist(): void {
     const owner = this.owner;
-    if (owner === null) return;
+    if (owner === null || !this.loaded) return;
     const generation = this.generation;
     const record: StoredQueue = { version: 1, owner, data: this.data };
     this.writeChain = this.writeChain
       .then(async () => {
         if (generation !== this.generation) return;
         await this.deps.storage.setItem(UPLOAD_QUEUE_STORAGE_KEY, JSON.stringify(record));
+        this.staleRecord = false;
       })
       .catch(() => undefined);
+  }
+
+  /** Yazmalarla aynı sıradadır: sonradan yazılan kaydı silmez. Hata çağıranı durdurmaz. */
+  private removeRecord(): Promise<void> {
+    this.writeChain = this.writeChain
+      .then(() => this.deps.storage.removeItem(UPLOAD_QUEUE_STORAGE_KEY))
+      .then(
+        () => {
+          this.staleRecord = false;
+        },
+        () => {
+          this.staleRecord = true;
+        },
+      );
+    return this.writeChain;
+  }
+
+  /** Kuyruğun yeni sahibi varsa eski kaydın üzerine onun kuyruğu yazılır, yoksa kayıt silinir. */
+  private retryRemoval(): void {
+    if (!this.staleRecord) return;
+    if (this.owner === null) void this.removeRecord();
+    else this.persist();
+  }
+
+  /** Yalnız testler: yeni açılan uygulama gibi, kayıt henüz hiç okunmadı. */
+  resetForTests(): void {
+    this.readRun += 1;
+    this.staleRecord = false;
+    this.readState = 'reading';
+    this.owner = null;
+    this.data = EMPTY_QUEUE;
+    this.emit();
   }
 
   /** Yalnız testler: bekleyen disk yazmaları. */

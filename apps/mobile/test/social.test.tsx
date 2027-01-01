@@ -234,7 +234,7 @@ describe('6.8 rozet yoklaması', () => {
 function friendsServer(
   options: {
     friends?: (cursor: string | null) => Response | Promise<Response>;
-    incoming?: () => Response | Promise<Response>;
+    incoming?: (cursor: string | null) => Response | Promise<Response>;
     pending?: number;
   } = {},
 ) {
@@ -251,7 +251,7 @@ function friendsServer(
     }
     if (path === '/friend-requests/incoming') {
       return options.incoming
-        ? options.incoming()
+        ? options.incoming(search.get('cursor'))
         : page([{ id: rid(1), sender: ECE, createdAt: new Date().toISOString() }]);
     }
     if (path === '/feed')
@@ -386,6 +386,29 @@ describe('P-20 Arkadaşlar', () => {
     const cursors = requestsTo(server, '/friends').map((r) => queryOf(r).get('cursor'));
     expect(cursors[0]).toBeNull();
     expect(cursors).toContain('c2');
+  });
+
+  it('sonraki sayfa INVALID_CURSOR: liste baştan yüklenir, hata görünmez', async () => {
+    let expired = false;
+    const since = '2026-12-01T10:00:00.000Z';
+    const server = friendsServer({
+      friends: (cursor) => {
+        if (cursor !== null) {
+          expired = true;
+          return apiError(400, 'INVALID_CURSOR', 'Liste yenilenmeli.');
+        }
+        return expired ? page([{ user: BURAK, since }]) : page([{ user: ALI, since }], 'c2');
+      },
+    });
+    seedSession();
+    await renderApp('/arkadaslar');
+    await waitFor(() => expect(screen.getByTestId(`friend-${ALI.id}`)).toBeTruthy());
+    await fireEvent(screen.getByTestId('friends-list'), 'onEndReached');
+    await waitFor(() => expect(screen.getByTestId(`friend-${BURAK.id}`)).toBeTruthy());
+    expect(screen.queryByTestId(`friend-${ALI.id}`)).toBeNull();
+    expect(screen.queryByTestId('friends-next-error')).toBeNull();
+    const cursors = requestsTo(server, '/friends').map((r) => queryOf(r).get('cursor'));
+    expect(cursors).toEqual([null, 'c2', null]);
   });
 
   it('aşağı çekip yenileme `me`yi (arkadaş sayısı) da yeniler', async () => {
@@ -577,6 +600,177 @@ describe('P-20 İstekler (iyimser kabul / ret)', () => {
     await waitFor(() => expect(screen.getByTestId(`request-${rid(1)}-problem`)).toBeTruthy());
     expect(screen.getByTestId(`request-${rid(1)}`)).toBeTruthy();
     expect(screen.queryByTestId(`request-${rid(2)}`)).toBeNull();
+  });
+
+  it('Reddet, sayfa isteği yenilemeyi beklerken: yeniden başlayan yenileme satırı geri getirmez', async () => {
+    const reject = deferred();
+    const answers: (() => void)[] = [];
+    let opened = false;
+    let rejected = false;
+    const rows = () =>
+      page(
+        [ECE, BURAK]
+          .map((sender, n) => ({
+            id: rid(n + 1),
+            sender,
+            createdAt: new Date().toISOString(),
+          }))
+          .filter((row) => !rejected || row.id !== rid(1)),
+        'c2',
+      );
+    const server = friendsServer({
+      pending: 2,
+      incoming: () => {
+        if (!opened) return rows();
+        // Sunucu yanıtı istek geldiği andaki hâldir; telefona sonra ulaşır.
+        const snapshot = rows();
+        return new Promise<Response>((resolve) => {
+          answers.push(() => resolve(snapshot));
+        });
+      },
+    });
+    addRoutes(server, (_r, path) =>
+      path === `/friend-requests/${rid(1)}/reject` ? reject.promise : null,
+    );
+    const settle = () =>
+      act(async () => {
+        await jest.advanceTimersByTimeAsync(10);
+      });
+    seedSession();
+    await renderApp('/arkadaslar');
+    await fireEvent.press(await screen.findByTestId('friends-tab-requests'));
+    await screen.findByTestId(`request-${rid(1)}-reject`);
+    opened = true;
+    await act(async () =>
+      appQueryClient.invalidateQueries({ queryKey: SOCIAL_KEYS.incoming, refetchType: 'none' }),
+    );
+    await fireEvent(screen.getByTestId('requests-list'), 'onEndReached');
+    await waitFor(() => expect(answers).toHaveLength(1));
+
+    await fireEvent.press(screen.getByTestId(`request-${rid(1)}-reject`));
+    await settle();
+    // Ret sunucuya işlenmeden okunan (yeniden başlatılan) liste gelir.
+    for (const answer of answers.splice(0)) answer();
+    await settle();
+    expect(screen.queryByTestId(`request-${rid(1)}`)).toBeNull();
+    expect(screen.getByTestId(`request-${rid(2)}`)).toBeTruthy();
+
+    rejected = true;
+    reject.resolve(new Response(null, { status: 204 }));
+    await settle();
+    expect(screen.queryByTestId(`request-${rid(1)}`)).toBeNull();
+    for (const answer of answers.splice(0)) answer();
+    await settle();
+    expect(screen.queryByTestId(`request-${rid(1)}`)).toBeNull();
+    expect(screen.getByTestId(`request-${rid(2)}`)).toBeTruthy();
+  });
+
+  const settle = () =>
+    act(async () => {
+      await jest.advanceTimersByTimeAsync(10);
+    });
+  const requestRow = (n: number, sender: typeof ALI) => ({
+    id: rid(n),
+    sender,
+    createdAt: new Date().toISOString(),
+  });
+  const incomingCursors = (server: OutfitServer) =>
+    requestsTo(server, '/friend-requests/incoming').map((r) => queryOf(r).get('cursor'));
+
+  it('Reddet başarısız, sonraki sayfa yoldayken: geri konan satır sayfa gelince kaybolmaz', async () => {
+    const reject = deferred();
+    const next = deferred();
+    const server = friendsServer({
+      pending: 2,
+      incoming: (cursor) =>
+        cursor === null ? page([requestRow(1, ECE), requestRow(2, BURAK)], 'c2') : next.promise,
+    });
+    addRoutes(server, (_r, path) =>
+      path === `/friend-requests/${rid(1)}/reject` ? reject.promise : null,
+    );
+    seedSession();
+    await renderApp('/arkadaslar');
+    await fireEvent.press(await screen.findByTestId('friends-tab-requests'));
+    await fireEvent.press(await screen.findByTestId(`request-${rid(1)}-reject`));
+    await settle();
+    expect(screen.queryByTestId(`request-${rid(1)}`)).toBeNull();
+    await fireEvent(screen.getByTestId('requests-list'), 'onEndReached');
+    await waitFor(() => expect(incomingCursors(server)).toContain('c2'));
+
+    reject.resolve(apiError(409, 'REQUEST_NOT_PENDING', 'Bu istek artık geçerli değil.'));
+    await settle();
+    expect(screen.getByTestId(`request-${rid(1)}`)).toBeTruthy();
+    next.resolve(page([requestRow(3, ALICAN)]));
+    await waitFor(() => expect(screen.getByTestId(`request-${rid(3)}`)).toBeTruthy());
+    expect(screen.getByTestId(`request-${rid(1)}`)).toBeTruthy();
+    expect(screen.getByTestId(`request-${rid(1)}-problem`)).toBeTruthy();
+  });
+
+  it('kişi profilinden Reddet, sonraki sayfa yoldayken: satır geri gelmez, liste yeniden okunur', async () => {
+    let rejected = false;
+    const next = deferred();
+    const server = friendsServer({
+      pending: 2,
+      incoming: (cursor) => {
+        if (cursor !== null) return next.promise;
+        const rows = [requestRow(1, ALI), requestRow(2, BURAK)];
+        return page(rejected ? rows.slice(1) : rows, 'c2');
+      },
+    });
+    addRoutes(server, (_r, path) => {
+      if (path === `/users/${ALI.id}`) {
+        return jsonResponse(200, {
+          user: ALI,
+          relationship: rejected
+            ? { status: 'NONE', requestId: null }
+            : { status: 'REQUEST_RECEIVED', requestId: rid(1) },
+          isMe: false,
+        });
+      }
+      if (path !== `/friend-requests/${rid(1)}/reject`) return null;
+      rejected = true;
+      return new Response(null, { status: 204 });
+    });
+    const firstPages = () => incomingCursors(server).filter((cursor) => cursor === null).length;
+    seedSession();
+    await renderApp('/arkadaslar');
+    await fireEvent.press(await screen.findByTestId('friends-tab-requests'));
+    const open = await screen.findByTestId(`request-${rid(1)}-open`);
+    await fireEvent(screen.getByTestId('requests-list'), 'onEndReached');
+    await waitFor(() => expect(incomingCursors(server)).toContain('c2'));
+    const before = firstPages();
+    await fireEvent.press(open);
+    await fireEvent.press(await screen.findByTestId('person-reject'));
+    await waitFor(() => expect(screen.getByTestId('person-add')).toBeTruthy());
+    next.resolve(page([requestRow(3, ALICAN)]));
+    await settle();
+    expect(JSON.stringify(appQueryClient.getQueryData(SOCIAL_KEYS.incoming))).not.toContain(rid(1));
+    expect(firstPages()).toBe(before + 1);
+  });
+
+  it('kabul sürerken aşağı çekilirse "Arkadaşsınız" kalır, düğmeler geri gelmez', async () => {
+    const accept = deferred();
+    const server = friendsServer({ pending: 1 });
+    addRoutes(server, (_r, path) =>
+      path === `/friend-requests/${rid(1)}/accept` ? accept.promise : null,
+    );
+    seedSession();
+    await renderApp('/arkadaslar');
+    await fireEvent.press(await screen.findByTestId('friends-tab-requests'));
+    await fireEvent.press(await screen.findByTestId(`request-${rid(1)}-accept`));
+    await settle();
+    const before = incomingCursors(server).length;
+    const { refreshControl } = screen.getByTestId('requests-list').props as {
+      refreshControl: { props: { onRefresh: () => void } };
+    };
+    await act(async () => refreshControl.props.onRefresh());
+    await settle();
+    expect(incomingCursors(server)).toHaveLength(before + 1);
+    expect(screen.getByTestId(`request-${rid(1)}-friends`)).toBeTruthy();
+    expect(screen.queryByTestId(`request-${rid(1)}-accept`)).toBeNull();
+    accept.resolve(jsonResponse(200, { friend: ECE }));
+    await settle();
+    expect(screen.getByTestId(`request-${rid(1)}-friends`)).toBeTruthy();
   });
 
   it("rozet geri alma: 0'dayken başarısız kabul (bağlantı koptu) rozeti 1 yapmaz", async () => {
@@ -1218,16 +1412,17 @@ describe('Rozet ve arkadaşlık verisi kullanıcıya bağlı', () => {
     expect(getSearchLockForTests()).toBeNull();
   });
 
-  it('aynı hesap yeniden girerse rozet kilidi ve veri yerinde kalır', async () => {
+  it('aynı hesap yeniden girerse de önceki oturumun verisi kalmaz (S-300)', async () => {
     const server = friendsServer({ pending: 1 });
     seedSession();
     await renderApp('/arkadaslar');
     await waitFor(() => expect(screen.getByTestId(`friend-${ALI.id}`)).toBeTruthy());
     void server;
+    appQueryClient.setQueryData(SOCIAL_KEYS.user(ALI.id), { user: ALI });
     await act(async () => {
       await completeSignIn(appQueryClient, sessionBody(USER_ID) as never);
     });
-    expect(appQueryClient.getQueryData(SOCIAL_KEYS.friends)).toBeDefined();
+    expect(appQueryClient.getQueryData(SOCIAL_KEYS.user(ALI.id))).toBeUndefined();
   });
 
   it('çıkışta yoklama durur, rozet önbelleği ve kilit silinir', async () => {

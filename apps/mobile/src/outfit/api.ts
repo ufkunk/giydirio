@@ -14,6 +14,7 @@ import type {
 } from '@kombin/contract';
 import type { QueryClient } from '@tanstack/react-query';
 import { apiRequest } from '../api/client.ts';
+import { patchQueryData } from '../query/patchCache.ts';
 import { ME_QUERY_KEY } from '../session/userData.ts';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -67,7 +68,7 @@ export async function updatePreferences(
   const preferences = isRecord(value) ? value.preferences : undefined;
   if (!isRecord(preferences)) throw unexpected();
   const next = preferences as unknown as Preferences;
-  client.setQueryData<Me>(ME_QUERY_KEY, (old) => (old ? { ...old, preferences: next } : old));
+  patchQueryData<Me>(client, ME_QUERY_KEY, (old) => (old ? { ...old, preferences: next } : old));
   return next;
 }
 
@@ -84,7 +85,9 @@ export async function putLocationConsent(
   const consent = isRecord(value) ? value.locationConsent : undefined;
   if (!isRecord(consent) || typeof consent.status !== 'string') throw unexpected();
   const next = consent as unknown as LocationConsent;
-  client.setQueryData<Me>(ME_QUERY_KEY, (old) => (old ? { ...old, locationConsent: next } : old));
+  patchQueryData<Me>(client, ME_QUERY_KEY, (old) =>
+    old ? { ...old, locationConsent: next } : old,
+  );
   return next;
 }
 

@@ -95,9 +95,11 @@ cmp -s "$FROM/media-list.txt" "$TMP/media-now.txt" ||
 log "yedek denetimi tamam: $(basename -- "$FROM") ($(grep -c . "$FROM/media-list.txt" || true) medya dosyası)"
 
 # --- 2) Hedef ---------------------------------------------------------------------------------
+# oneoff=False: tek seferlik `kdc run` konteynerleri (sunucu komutları) api/worker sanılmasın.
 cid_of() {
   docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
-    --filter "label=com.docker.compose.service=$1" | awk 'NR == 1'
+    --filter "label=com.docker.compose.service=$1" \
+    --filter "label=com.docker.compose.oneoff=False" | awk 'NR == 1'
 }
 running() { [[ -n $1 && $(docker inspect -f '{{.State.Running}}' "$1" 2> /dev/null) == true ]]; }
 release_version() {

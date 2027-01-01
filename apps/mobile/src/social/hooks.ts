@@ -14,6 +14,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, NetworkError } from '../api/errors.ts';
 import { isAbort, messageFor } from '../auth/submitErrors.ts';
 import { blockedSince, moderationSequence } from '../moderation/events.ts';
+import { cancelRefresh, patchQueriesData, patchQueryData } from '../query/patchCache.ts';
 import { ME_QUERY_KEY } from '../session/userData.ts';
 import { SHARE_KEYS, fetchUserShares } from '../share/api.ts';
 import type { Page } from '../wear/api.ts';
@@ -107,10 +108,10 @@ export function useDebounced(value: string, delayMs = 300): string {
 
 /** Bir kişinin ilişkisini arama sonuçlarında ve profilde değiştirir. */
 export function setRelationship(client: QueryClient, userId: string, relationship: Relationship) {
-  client.setQueriesData<UserWithRelationship[]>({ queryKey: SOCIAL_KEYS.searchRoot }, (rows) =>
+  patchQueriesData<UserWithRelationship[]>(client, { queryKey: SOCIAL_KEYS.searchRoot }, (rows) =>
     rows?.map((row) => (row.user.id === userId ? { ...row, relationship } : row)),
   );
-  client.setQueryData<UserProfile>(SOCIAL_KEYS.user(userId), (profile) =>
+  patchQueryData<UserProfile>(client, SOCIAL_KEYS.user(userId), (profile) =>
     profile ? { ...profile, relationship } : profile,
   );
 }
@@ -126,7 +127,7 @@ export interface IncomingPosition {
 
 export function removeIncoming(client: QueryClient, requestId: string): IncomingPosition | null {
   let position: IncomingPosition | null = null;
-  client.setQueryData<IncomingData>(SOCIAL_KEYS.incoming, (data) =>
+  patchQueryData<IncomingData>(client, SOCIAL_KEYS.incoming, (data) =>
     data
       ? {
           ...data,
@@ -144,7 +145,7 @@ export function removeIncoming(client: QueryClient, requestId: string): Incoming
 
 /** Ret geri alınırken yalnız o satır eski yerine konur; arada değişen diğer satırlar korunur. */
 export function restoreIncoming(client: QueryClient, position: IncomingPosition): void {
-  client.setQueryData<IncomingData>(SOCIAL_KEYS.incoming, (data) => {
+  patchQueryData<IncomingData>(client, SOCIAL_KEYS.incoming, (data) => {
     if (!data || data.pages.length === 0) return data;
     if (data.pages.some((page) => page.items.some((row) => row.id === position.row.id))) {
       return data;
@@ -164,7 +165,7 @@ export function restoreIncoming(client: QueryClient, position: IncomingPosition)
 
 /** Kabul edilen istek önbellekte işaretlenir: bölüm / ekran değişse de satır "Arkadaşsınız" kalır. */
 export function markIncomingAccepted(client: QueryClient, requestId: string): void {
-  client.setQueryData<IncomingData>(SOCIAL_KEYS.incoming, (data) =>
+  patchQueryData<IncomingData>(client, SOCIAL_KEYS.incoming, (data) =>
     data
       ? {
           ...data,
@@ -293,6 +294,8 @@ export function useRelationshipActions() {
           setRelationship(client, userId, { status: 'NONE', requestId: null });
           removeIncoming(client, requestId);
           adjustBadges(client, { pendingFriendRequests: -1 });
+          // Yoldaki liste yanıtı ret işlenmeden okunmuş olabilir: iptal edilir, yeniden okunur.
+          void client.invalidateQueries({ queryKey: SOCIAL_KEYS.incoming });
           void client.invalidateQueries({ queryKey: SOCIAL_KEYS.badgesRoot });
         }
       } catch (error) {
@@ -344,7 +347,11 @@ export function primaryActionOf(userId: string, relationship: Relationship): Pen
 
 // ---------- P-20 İstekler: iyimser kabul / ret ----------
 
-export type RequestOutcome = 'accepted';
+/**
+ * Süren eylem. `accepted`: satır "Arkadaşsınız"; `rejected`: satır gizli. Bu arada gelen eski liste
+ * yanıtı düğmeleri ya da satırı geri getirmesin.
+ */
+export type RequestOutcome = 'accepted' | 'rejected';
 
 /**
  * Gelen isteği kabul / ret (7.10 / 7.11), iyimser:
@@ -405,31 +412,37 @@ export function useIncomingActions(online: boolean) {
       if (action === 'accept') {
         setOutcome(request.id, 'accepted');
       } else {
-        // Yoldaki bir liste yenilemesi kaldırılan satırı geri getirmesin.
-        await client.cancelQueries({ queryKey: SOCIAL_KEYS.incoming });
+        // Yoldaki bir liste yenilemesi kaldırılan satırı geri getirmesin. İptal edilen yenileme hemen
+        // yeniden başlayabilir (bekleyen sonraki sayfa, useNextPage.ts): satır ayrıca gizlenir.
+        setOutcome(request.id, 'rejected');
+        await cancelRefresh(client, { queryKey: SOCIAL_KEYS.incoming });
         position = removeIncoming(client, request.id);
       }
       // Yoldaki bir rozet yoklaması iyimser sayıyı ezmesin.
-      await client.cancelQueries({ queryKey: SOCIAL_KEYS.badgesRoot });
+      await cancelRefresh(client, { queryKey: SOCIAL_KEYS.badgesRoot });
       const applied = adjustBadges(client, { pendingFriendRequests: -1 });
       try {
         if (action === 'accept') {
           await acceptFriendRequest(request.id);
           // Yoldaki bir liste yenilemesi işareti ezmesin; işaret önbellekte kalır.
-          await client.cancelQueries({ queryKey: SOCIAL_KEYS.incoming });
+          await cancelRefresh(client, { queryKey: SOCIAL_KEYS.incoming });
           markIncomingAccepted(client, request.id);
           setOutcome(request.id, null);
           setRelationship(client, request.sender.id, { status: 'FRIEND', requestId: null });
           afterFriendshipChange(client, request.sender.id);
         } else {
           await rejectFriendRequest(request.id);
+          // Ret işlenmeden okunmuş liste geldiyse ya da yoldaysa satır yine kaldırılır.
+          await cancelRefresh(client, { queryKey: SOCIAL_KEYS.incoming });
+          removeIncoming(client, request.id);
+          setOutcome(request.id, null);
           setRelationship(client, request.sender.id, { status: 'NONE', requestId: null });
           void client.invalidateQueries({ queryKey: SOCIAL_KEYS.badgesRoot });
         }
       } catch (error) {
         revertBadges(client, applied);
-        if (action === 'accept') setOutcome(request.id, null);
-        else if (position) restoreIncoming(client, position);
+        if (position) restoreIncoming(client, position);
+        setOutcome(request.id, null);
         const found = problemOf(error);
         if (found) setProblemFor(request.id, { action, problem: found });
         if (found?.kind === 'api') {
@@ -442,13 +455,13 @@ export function useIncomingActions(online: boolean) {
     [client, online, setOutcome, setProblemFor],
   );
 
-  /** Liste yenilenince kabul edilmiş satırların yerel işareti bırakılır. */
-  const resetOutcomes = useCallback(() => {
-    setOutcomes(new Map());
-    setProblems(new Map());
-  }, []);
+  /**
+   * Liste yenilenince eski hata kutuları kalkar. `outcomes` temizlenmez: yalnız süren kabul ve
+   * retleri tutar (bitince `act` siler); yenilenen liste onları henüz işlenmemiş gösterebilir.
+   */
+  const clearProblems = useCallback(() => setProblems(new Map()), []);
 
-  return { outcomes, problems, act, resetOutcomes };
+  return { outcomes, problems, act, clearProblems };
 }
 
 // ---------- P-22 Arkadaşlıktan çıkar ----------

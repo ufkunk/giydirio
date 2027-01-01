@@ -8,12 +8,14 @@ import { loadConfig } from '../src/config.ts';
 import { createPrisma, type PrismaClient } from '../src/db.ts';
 import { runCleanupHourly } from '../src/jobs/cleanup-hourly.ts';
 import { cleanupHourlyJob } from '../src/jobs/cleanup-hourly.ts';
+import { EMAIL_QUEUE_OPTIONS } from '../src/jobs/email.ts';
 import { createBossQueue } from '../src/jobs/enqueue.ts';
 import { MEDIA_QUEUE_OPTIONS } from '../src/jobs/media-queues.ts';
 import { JOBS, createBoss } from '../src/jobs/queues.ts';
 import { ensureQueue, registerJobs, type JobLogger } from '../src/jobs/registry.ts';
 import { HOUR_MS } from '../src/lib/clock.ts';
 import { withTx } from '../src/lib/tx.ts';
+import { clearDeletedMark } from '../src/wardrobe/deleted-crash.ts';
 import { loadLegalLibrary } from '../src/web/legal-loader.ts';
 import { FakeClock, createTestPrisma, describeDb, testDatabaseUrl, truncate } from './helpers.ts';
 
@@ -126,7 +128,108 @@ describeDb('worker (Postgres)', () => {
     }
   });
 
-  it('cleanup.hourly süresi dolmuş sayaçları siler, istemci hata kaydını kırpar', async () => {
+  it('A29: silme işareti gerçek pg-boss işinde: yalnız active işe yazılır, süre dolup yeniden denenince korunur, bir kez okunur', async () => {
+    const boss = createBoss(testDatabaseUrl!, 'api');
+    boss.on('error', () => {});
+    await boss.start();
+    try {
+      // Yalıtım için paylaşım kuyruğu: bu dosyada başka test kullanmaz.
+      await ensureQueue(boss, JOBS.shareProcess, { ...MEDIA_QUEUE_OPTIONS[JOBS.shareProcess] });
+      await prisma.$executeRaw`DELETE FROM pgboss.job WHERE name = ${JOBS.shareProcess}`;
+      const queue = createBossQueue(boss, () => {});
+      const shareId = randomUUID();
+      const owner = randomUUID();
+      const mark = () =>
+        withTx(prisma, (tx) => queue.markDeletedInTx(tx, JOBS.shareProcess, shareId, owner));
+      const take = () =>
+        withTx(prisma, (tx) => queue.takeDeletedOwner(tx, JOBS.shareProcess, shareId));
+
+      await withTx(prisma, (tx) => queue.enqueueInTx(tx, JOBS.shareProcess, { shareId }));
+      expect(await mark()).toBe(false); // henüz alınmadı
+      const [first] = await boss.fetch(JOBS.shareProcess);
+      expect(first?.data).toEqual({ shareId });
+      expect(await mark()).toBe(true);
+      expect(await queue.countUnsettledDeletions(prisma, owner)).toBe(1);
+
+      // Süre dolması / hata aynı yoldan geçer: iş `data`'sıyla yeniden denemeye döner.
+      await boss.fail(JOBS.shareProcess, first!.id);
+      expect(await queue.countUnsettledDeletions(prisma, owner)).toBe(1);
+      expect(await mark()).toBe(false);
+      await prisma.$executeRaw`
+        UPDATE pgboss.job SET start_after = now() - interval '1 minute'
+         WHERE name = ${JOBS.shareProcess}`;
+      const [second] = await boss.fetch(JOBS.shareProcess);
+      expect(second?.id).toBe(first!.id);
+      expect(await take()).toBe(owner);
+      expect(await take()).toBeNull();
+      expect(await queue.countUnsettledDeletions(prisma, owner)).toBe(0);
+
+      // Kontrollü biten deneme: işaret iş tamamlanmadan kalkar, tamamlanan işte kimlik kalmaz.
+      expect(await mark()).toBe(true);
+      await clearDeletedMark({ prisma, jobs: queue, log: silent }, JOBS.shareProcess, shareId);
+      expect(await queue.countUnsettledDeletions(prisma, owner)).toBe(0);
+      await boss.complete(JOBS.shareProcess, second!.id);
+      const [done] = await prisma.$queryRaw<{ state: string; data: unknown }[]>`
+        SELECT state::text AS state, data FROM pgboss.job WHERE id = ${second!.id}::uuid`;
+      expect(done).toEqual({ state: 'completed', data: { shareId } });
+    } finally {
+      await boss.stop({ graceful: false });
+    }
+  });
+
+  it('A29 Ö-1: süresi dolan kişisel e-posta işleri 5 dk aralıklı bakımda silinir; eski kuyruk ayarı güncellenir', async () => {
+    const name = JOBS.emailCode;
+    // `api` rolü: bakım zamanlayıcısı yok, tur testten elle çalıştırılır.
+    const boss = createBoss(testDatabaseUrl!, 'api');
+    boss.on('error', () => {});
+    await boss.start();
+    try {
+      await ensureQueue(boss, name, { ...EMAIL_QUEUE_OPTIONS[name] });
+      await boss.updateQueue(name, { retentionSeconds: 3600, deleteAfterSeconds: 3600 });
+      expect(await ensureQueue(boss, name, { ...EMAIL_QUEUE_OPTIONS[name] })).toBe('updated');
+      expect(await boss.getQueue(name)).toMatchObject({
+        retentionSeconds: 3000,
+        deleteAfterSeconds: 3000,
+      });
+
+      await prisma.$executeRaw`DELETE FROM pgboss.job WHERE name = ${name}`;
+      const send = async () => (await boss.send(name, { to: 'a@b.test', code: '111222' }))!;
+      const done = await send();
+      const recent = await send();
+      const waiting = await send();
+      const fresh = await send();
+      const finish = (id: string, minutes: number) => prisma.$executeRaw`
+        UPDATE pgboss.job
+           SET state = 'completed', completed_on = now() - make_interval(mins => ${minutes}::int)
+         WHERE name = ${name} AND id = ${id}::uuid`;
+      await finish(done, 51);
+      await finish(recent, 49);
+      await prisma.$executeRaw`
+        UPDATE pgboss.job SET keep_until = keep_until - interval '51 minutes'
+         WHERE name = ${name} AND id = ${waiting}::uuid`;
+      const left = async () => {
+        const rows = await prisma.$queryRaw<{ id: string }[]>`
+          SELECT id::text AS id FROM pgboss.job WHERE name = ${name}`;
+        return rows.map((r) => r.id).sort();
+      };
+      const lastMaintained = (minutes: number) => prisma.$executeRaw`
+        UPDATE pgboss.queue SET maintain_on = now() - make_interval(mins => ${minutes}::int)
+         WHERE name = ${name}`;
+
+      await lastMaintained(4);
+      await boss.supervise(name);
+      expect(await left()).toHaveLength(4);
+
+      await lastMaintained(6);
+      await boss.supervise(name);
+      expect(await left()).toEqual([recent, fresh].sort());
+    } finally {
+      await prisma.$executeRaw`DELETE FROM pgboss.job WHERE name = ${name}`;
+      await boss.stop({ graceful: false });
+    }
+  });
+
+  it('cleanup.hourly süresi dolmuş sayaçları siler,istemci hata kaydını kırpar', async () => {
     const clock = new FakeClock(new Date('2026-12-14T12:05:00.000Z'));
     const now = clock.now();
     const old = new Date(now.getTime() - 2 * HOUR_MS);

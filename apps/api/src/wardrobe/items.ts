@@ -2,6 +2,7 @@
 // okunur; başkasının parçası her uçta `404` (moderatör dahil).
 import type { MediaRef, WardrobeItem } from '@kombin/contract';
 import type { Prisma, PrismaClient, Tx } from '../db.ts';
+import type { JobQueue } from '../jobs/enqueue.ts';
 
 export const ITEM_INCLUDE = {
   photo: { select: { id: true, width: true, height: true, processedAt: true } },
@@ -73,13 +74,28 @@ export function computeTagged(item: {
  * Aynı anda işlenen kayıt sayısı (şema 3.3; 1.9): `PROCESSING` parça + paylaşım + işlenmekte olan
  * kesik görüntü. Kısmi dizinlerden okunur.
  */
-export async function processingCount(db: PrismaClient | Tx, ownerId: string): Promise<number> {
+async function processingCount(db: PrismaClient | Tx, ownerId: string): Promise<number> {
   const rows = await db.$queryRaw<{ processing: number }[]>`
     SELECT ((SELECT count(*) FROM wardrobe_items WHERE owner_id = ${ownerId}::uuid AND status = 'PROCESSING')
           + (SELECT count(*) FROM shares WHERE author_id = ${ownerId}::uuid AND status = 'PROCESSING')
           + (SELECT count(*) FROM media_files WHERE owner_id = ${ownerId}::uuid AND kind = 'ITEM_CUTOUT'
                                                  AND processed_at IS NULL))::int AS processing`;
   return rows[0]?.processing ?? 0;
+}
+
+/**
+ * 20 sınırına giren toplam: işlenmekte olan kayıtlar + silinmiş ama denemesinin sonucu henüz belli
+ * olmayanlar (8.8). İkincisi sayılmasaydı deneme sürerken silmek yeri hemen boşaltır, çökme sayılana
+ * kadar (~5 dk) sınırsız yeni dosya denenebilirdi. Önce kayıtlar sayılır: araya giren silme eksik
+ * saydırmaz.
+ */
+export async function processingLoad(
+  ctx: { jobs: Pick<JobQueue, 'countUnsettledDeletions'> },
+  db: PrismaClient | Tx,
+  ownerId: string,
+): Promise<number> {
+  const processing = await processingCount(db, ownerId);
+  return processing + (await ctx.jobs.countUnsettledDeletions(db, ownerId));
 }
 
 /** 300 kotasına sayılan parça sayısı (`FAILED` olmayanlar). */

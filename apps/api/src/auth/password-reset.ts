@@ -6,7 +6,7 @@ import { withTx } from '../lib/tx.ts';
 import { RULES } from '../rate-limit/rules.ts';
 import { convertCodesToDecoy, requestCode, verifyCode, type ChallengeResult } from './codes.ts';
 import { pairKey } from './keys.ts';
-import { notifyCodeLockout, withCodeAttempt } from './verify.ts';
+import { notifyCodeLockout, readLockoutTarget, withCodeAttempt } from './verify.ts';
 
 /**
  * 5.6: hesap varsa (doğrulanmamış ve askıdaki dahil) kod üretilir; yoksa tuzak. Hedef e-posta + IP
@@ -33,10 +33,10 @@ export async function requestPasswordReset(
       ],
     });
   });
-  if (outcome.code !== null) {
+  if (outcome.issued !== null) {
     ctx.jobs.enqueue(JOBS.emailCode, {
       to: input.email,
-      code: outcome.code,
+      ...outcome.issued,
       purpose: 'PASSWORD_RESET',
       registration: false,
     });
@@ -67,18 +67,10 @@ export async function confirmPasswordReset(
         now,
       });
       if (!outcome.ok) {
-        const lockoutEmail = outcome.lockoutUserId
-          ? ((
-              await tx.user.findUnique({
-                where: { id: outcome.lockoutUserId },
-                select: { email: true },
-              })
-            )?.email ?? null)
-          : null;
         return {
           ok: false as const,
           error: outcome.error,
-          lockoutEmail,
+          lockout: await readLockoutTarget(tx, outcome, input.challengeId),
           wrongAttempt: outcome.wrongAttempt,
         };
       }
@@ -114,7 +106,7 @@ export async function confirmPasswordReset(
   );
 
   if (!result.ok) {
-    await notifyCodeLockout(ctx, result.lockoutEmail);
+    await notifyCodeLockout(ctx, result.lockout);
     throw new ApiError(result.error);
   }
 }

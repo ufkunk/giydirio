@@ -13,6 +13,7 @@ import { HOUR_MS } from '../lib/clock.ts';
 import { sha256 } from '../lib/crypto.ts';
 import { bytesEqual, newId } from '../lib/tokens.ts';
 import { withTx } from '../lib/tx.ts';
+import { GLOBAL_KEY } from '../rate-limit/limiter.ts';
 import { RULES, STATE_RULES } from '../rate-limit/rules.ts';
 import {
   advisoryXactLock,
@@ -20,7 +21,7 @@ import {
   type ChallengeResult,
   type CodeRequestOutcome,
 } from './codes.ts';
-import { emailBlockHmac, networkBlockKey, targetEmailHmac } from './keys.ts';
+import { EQUAL_WORK_PAD, emailBlockHmac, networkBlockKey, targetEmailHmac } from './keys.ts';
 import { activeBlockSeconds, setBlock } from './locks.ts';
 import { ageAtLeast, isKnownTimeZone, todayIn } from './dates.ts';
 
@@ -60,14 +61,21 @@ async function enforceRegistrationLimits(
   const { limiter, prisma } = ctx;
 
   // Sıkı mod tetiği: son saatte 30 kayıt e-postası veya kayıt payının yarısı.
-  const recentEmails = await limiter.peek(RULES.registerEmailGlobalHour, 'global');
+  const recentEmails = await limiter.peek(RULES.registerEmailGlobalHour, GLOBAL_KEY);
   const usage = await dailyUsage(prisma, ctx.config, now);
   const shareHalf = Math.floor(ctx.config.emailDailyLimit * STRICT_MODE_SHARE);
   if (!recentEmails.allowed || usage.registration >= shareHalf) {
-    await setBlock(prisma, limiter, STATE_RULES.registerStrictMode, 'global', now, STRICT_MODE_MS);
+    await setBlock(
+      prisma,
+      limiter,
+      STATE_RULES.registerStrictMode,
+      GLOBAL_KEY,
+      now,
+      STRICT_MODE_MS,
+    );
   }
   const strict =
-    (await activeBlockSeconds(prisma, limiter, STATE_RULES.registerStrictMode, 'global', now)) !==
+    (await activeBlockSeconds(prisma, limiter, STATE_RULES.registerStrictMode, GLOBAL_KEY, now)) !==
     null;
 
   // Bütün sayaçlar her istekte sayılır (reddedilen dahil, 1.9).
@@ -334,36 +342,39 @@ async function lockRegistrationEmail(
 }
 
 /**
- * Eşit iş dolgusunun anahtar öneki (1.11, K6 inceleme zamanlama bulgusu): yeni hesap yolu, tuzak
- * yolların bildirim sayacı yazısının (`account_notice_email_day`) aynısını bu önekli anahtara yapar.
- * Bu anahtar hiçbir karara girmez, satır pencere sonunda silinir.
+ * Commit'ten sonra: e-posta işleri (yanıt beklemez) ve sıkı mod tetik sayacı.
+ *
+ * Eşit iş (1.11, A16): sınır kaynaklı olmayan HER yol (yeni, kayıtlı, engelli, yeniden deneme; bilgi
+ * e-postası bugün gitmiş olsa da) aynı iki sayaç yazısını yapar. Sayılacak bir şey yoksa yazı karara
+ * girmeyen dolgu anahtarına gider; eksik commit e-postanın kayıtlı olduğunu süreden sızdırırdı.
  */
-const EQUAL_WORK_PAD = 'esit-is:';
-
-/** Commit'ten sonra: e-posta işleri (yanıt beklemez) ve sıkı mod tetik sayacı. */
 async function afterCommit(ctx: AppContext, branch: Branch): Promise<void> {
-  if (branch.kind === 'code') {
-    if (branch.outcome.code === null) return;
-    // Tuzak yol burada bildirim sayacını artırır (aşağıda); yanıt süresi yollar arasında ayrışmasın
-    // diye yeni hesap yolu da aynı yazıyı yapar (önceden ~5-10 ms sistematik fark ölçülüyordu).
-    await ctx.limiter.hit(RULES.accountNoticeEmailDay, `${EQUAL_WORK_PAD}${branch.email}`);
+  // Sınır kararı hesap durumuna bakılmadan verilir (1.11); burada yazı yapılmaması bir şey sızdırmaz.
+  if (branch.outcome.limited) return;
+  const { email } = branch;
+  const issued = branch.kind === 'code' ? branch.outcome.issued : null;
+  const kind = branch.kind === 'notice' ? branch.notice : null;
+  // Bilgi e-postası adrese 24 saatte 1.
+  const notice = await ctx.limiter.hit(
+    RULES.accountNoticeEmailDay,
+    kind === null ? `${EQUAL_WORK_PAD}${email}` : email,
+  );
+  let sent = false;
+  if (issued !== null) {
     ctx.jobs.enqueue(JOBS.emailCode, {
-      to: branch.email,
-      code: branch.outcome.code,
+      to: email,
+      ...issued,
       purpose: 'EMAIL_VERIFY',
       registration: true,
     });
-    await ctx.limiter.hit(RULES.registerEmailGlobalHour, 'global');
-    return;
+    sent = true;
+  } else if (kind !== null && notice.allowed) {
+    ctx.jobs.enqueue(JOBS.emailAccount, { to: email, kind, registration: true });
+    sent = true;
   }
-  // Bilgi e-postası: sınır kaynaklı istekte gitmez; adrese 24 saatte 1.
-  if (branch.notice === null || branch.outcome.limited) return;
-  const notice = await ctx.limiter.hit(RULES.accountNoticeEmailDay, branch.email);
-  if (!notice.allowed) return;
-  ctx.jobs.enqueue(JOBS.emailAccount, {
-    to: branch.email,
-    kind: branch.notice,
-    registration: true,
-  });
-  await ctx.limiter.hit(RULES.registerEmailGlobalHour, 'global');
+  // Gerçek sayaç yalnız giden e-postayı sayar: 30'da sıkı mod açılır.
+  await ctx.limiter.hit(
+    RULES.registerEmailGlobalHour,
+    sent ? GLOBAL_KEY : `${EQUAL_WORK_PAD}${GLOBAL_KEY}`,
+  );
 }

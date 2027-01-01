@@ -10,7 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import type { CapacityProvider } from '../src/capacity.ts';
 import type { PrismaClient } from '../src/db.ts';
 import { runCleanupHourly } from '../src/jobs/cleanup-hourly.ts';
-import { DeadlineExceeded, handleItemCutout } from '../src/jobs/media-jobs.ts';
+import { DeadlineExceeded, handleItemCutout, handleItemProcess } from '../src/jobs/media-jobs.ts';
 import { JOBS } from '../src/jobs/queues.ts';
 import { DAY_MS, HOUR_MS, MINUTE_MS } from '../src/lib/clock.ts';
 import { ContentError, processCutout } from '../src/media/image.ts';
@@ -100,15 +100,18 @@ describeDb('kesik görüntü uçları (Postgres, K5)', () => {
   const deps = () => mediaDeps(prisma, h.clock, storage);
 
   /** Kurulum kimliğiyle yüklenmiş ve işlenmiş, temizlemesi PENDING parça. */
-  async function pendingItem(installId: string | null = install): Promise<WardrobeItem> {
-    const res = await upload(h.app, me.token, photo, installId ? { install: installId } : {});
+  async function pendingItem(
+    installId: string | null = install,
+    owner: { token: string } = me,
+  ): Promise<WardrobeItem> {
+    const res = await upload(h.app, owner.token, photo, installId ? { install: installId } : {});
     expect(res.statusCode, res.body).toBe(202);
     await runQueued(h.jobs, deps(), JOBS.itemProcess);
     const get = await request(
       h.app,
       'GET',
       `/api/v1/wardrobe/items/${res.json().item.id}`,
-      me.token,
+      owner.token,
     );
     const item = wardrobeItemResponseSchema.parse(get.json()).item;
     expect(item.cleanupStatus).toBe('PENDING');
@@ -613,6 +616,48 @@ describeDb('kesik görüntü uçları (Postgres, K5)', () => {
       ).toBe(2);
     });
 
+    it('(v) kesik görüntüsü çökmüş parçanın silinmesi: upload_crash_day +1, upload_failed_day değişmez; iş active iken yeniden denemede', async () => {
+      const del = async (id: string) =>
+        expect(
+          (await request(h.app, 'DELETE', `/api/v1/wardrobe/items/${id}`, me.token)).statusCode,
+        ).toBe(204);
+      const accepted = async () => {
+        const item = await pendingItem();
+        expect((await putCutout(h.app, me.token, item.id, cutout, install)).statusCode).toBe(202);
+        return item.id;
+      };
+      // İş artık etkin değil: silmede sayılır.
+      const idle = await accepted();
+      h.jobs.clear();
+      await prisma.wardrobeItem.update({ where: { id: idle }, data: { cutoutOpenAttempts: 1 } });
+      await del(idle);
+      expect(await counter(prisma, RULES.uploadCrashDay.name)).toBe(1);
+
+      // Çökmeden hemen sonra: iş süresi dolup yeniden denenince sayılır; fren tutar ve bekleyen kapanır.
+      const waiting = await accepted();
+      h.jobs.clear();
+      const crashed = await accepted();
+      await expect(
+        runQueued(
+          h.jobs,
+          mediaDeps(prisma, h.clock, storage, {
+            processCutout: () => Promise.reject(new DeadlineExceeded()),
+          }),
+          JOBS.itemCutout,
+        ),
+      ).rejects.toBeInstanceOf(DeadlineExceeded);
+      await del(crashed);
+      expect(await counter(prisma, RULES.uploadCrashDay.name)).toBe(1);
+      await handleItemCutout(mediaDeps(prisma, h.clock, storage, { jobs: h.jobs }), {
+        data: { itemId: crashed },
+        retryCount: 1,
+      });
+      expect(await counter(prisma, RULES.uploadCrashDay.name)).toBe(2);
+      expect(await counter(prisma, RULES.uploadFailedDay.name)).toBe(0);
+      expect(await opsCount(prisma, 'cleanup_failed_crash')).toBe(2);
+      expect((await row(waiting)).cleanupStatus).toBe('FAILED');
+    });
+
     it('(q) hiç başlamamış iş: 2 saat sonra süpürme durumu değiştirmez, işi tek kez yeniden kuyruğa alır; 7 gün + 1 dk → timeout', async () => {
       const sweep = () =>
         runCleanupHourly({
@@ -668,6 +713,138 @@ describeDb('kesik görüntü uçları (Postgres, K5)', () => {
       expect((await row(item.id)).cleanupStatus).toBe('PENDING');
       // Sonraki gönderim olağan.
       expect((await putCutout(h.app, me.token, item.id, cutout, install)).statusCode).toBe(202);
+    });
+  });
+
+  // Requirements KOMBIN-GARDIROP-05 "Fren iki yönlüdür" ve test (o), karar 44: kesik görüntüde
+  // `cutout_open_attempts` koşulu yoktur (asıl fotoğraf ve paylaşımda `open_attempts` ≥ 1 kalır).
+  describe('çökme freni iki yönlü (sözleşme 8.10 (s), (t), (u))', () => {
+    let calls = 0;
+    beforeEach(() => {
+      calls = 0;
+    });
+    const counting = (onClosureStep?: (index: number) => boolean) =>
+      mediaDeps(prisma, h.clock, storage, {
+        processCutout: (input) => {
+          calls++;
+          return processCutout(input);
+        },
+        ...(onClosureStep ? { onClosureStep } : {}),
+      });
+    const holdBrake = async (hits: number) => {
+      for (let i = 0; i < hits; i++) await deps().limiter.hit(RULES.uploadCrashDay, me.userId);
+    };
+    async function acceptedCutout(owner: { token: string } = me): Promise<string> {
+      const item = await pendingItem(install, owner);
+      const res = await putCutout(h.app, owner.token, item.id, cutout, install);
+      expect(res.statusCode, res.body).toBe(202);
+      h.jobs.clear();
+      return item.id;
+    }
+    const cutoutMedia = (id: string) => prisma.mediaFile.count({ where: { cutoutItemId: id } });
+
+    it.each(['cutout', 'photo'] as const)(
+      '(s) freni tutan çökme (%s): hiç denenmemiş bekleyen kesik görüntü toplu kapatmada işlenmeden kapanır',
+      async (trigger) => {
+        const waiting = await acceptedCutout();
+        const foreign = await acceptedCutout(other);
+        const freshPhoto = await insertItem(prisma, me.userId, { status: 'PROCESSING' });
+        expect(await row(waiting)).toMatchObject({
+          cutoutOpenAttempts: 0,
+          cutoutAttemptStartedAt: null,
+        });
+
+        if (trigger === 'cutout') {
+          const crashed = await acceptedCutout();
+          await prisma.wardrobeItem.update({
+            where: { id: crashed },
+            data: { cutoutOpenAttempts: 2 },
+          });
+          await holdBrake(1); // bugün bir çöken iş daha önce
+          await handleItemCutout(counting(), { data: { itemId: crashed }, retryCount: 2 });
+          expect(await opsCount(prisma, 'cleanup_failed_crash')).toBe(1);
+        } else {
+          const crashed = await insertItem(prisma, me.userId, {
+            status: 'PROCESSING',
+            openAttempts: 2,
+          });
+          await holdBrake(1);
+          await handleItemProcess(counting(), { data: { itemId: crashed.id }, retryCount: 2 });
+          expect(await opsCount(prisma, 'upload_failed_crash')).toBe(1);
+        }
+
+        const closed = async () => {
+          expect(calls).toBe(0);
+          expect(await row(waiting)).toMatchObject({
+            status: 'READY',
+            cleanupStatus: 'FAILED',
+            cutoutOpenAttempts: 0,
+            cutoutAttemptStartedAt: null,
+            uploaderInstallHash: null,
+          });
+          expect(await cutoutMedia(waiting)).toBe(0);
+          expect(await opsCount(prisma, 'cleanup_failed_crash_user')).toBe(1);
+          // Yalnız tetikleyen çökme sayıldı; kapatma iki kullanıcı sayacını da artırmaz.
+          expect(await counter(prisma, RULES.uploadCrashDay.name)).toBe(2);
+          expect(await counter(prisma, RULES.uploadFailedDay.name)).toBe(
+            trigger === 'photo' ? 1 : 0,
+          );
+        };
+        await closed();
+        // Kapanan görüntünün kuyruktaki işi sonradan başlar: hiçbir şey yapmadan biter.
+        await handleItemCutout(counting(), { data: { itemId: waiting }, retryCount: 0 });
+        await closed();
+
+        // Hiç denenmemiş asıl fotoğrafa ve başka kullanıcının kesik görüntüsüne dokunulmaz.
+        expect((await row(freshPhoto.id)).status).toBe('PROCESSING');
+        expect((await row(foreign)).cleanupStatus).toBe('PENDING');
+        expect(await cutoutMedia(foreign)).toBe(1);
+      },
+    );
+
+    it('(t) fren tutuluyken kabul edilen kesik görüntü 202 alır, ilk deneme başında işlenmeden kapanır', async () => {
+      const item = await pendingItem();
+      await holdBrake(2);
+      expect((await putCutout(h.app, me.token, item.id, cutout, install)).statusCode).toBe(202);
+      const noClosure = counting(() => {
+        throw new Error('kapatma başlamamalı');
+      });
+      expect(await runQueued(h.jobs, noClosure, JOBS.itemCutout)).toBe(1);
+      expect(calls).toBe(0);
+      expect(await row(item.id)).toMatchObject({
+        status: 'READY',
+        cleanupStatus: 'FAILED',
+        cutoutOpenAttempts: 0,
+        uploaderInstallHash: null,
+      });
+      expect(await cutoutMedia(item.id)).toBe(0);
+      expect(await opsCount(prisma, 'cleanup_failed_crash_user')).toBe(1);
+      expect(await opsCount(prisma, 'cleanup_failed_crash')).toBe(0);
+      expect(await counter(prisma, RULES.uploadCrashDay.name)).toBe(2);
+      expect(await counter(prisma, RULES.uploadFailedDay.name)).toBe(0);
+      const get = await request(h.app, 'GET', `/api/v1/wardrobe/items/${item.id}`, me.token);
+      expect(get.json().item).toMatchObject({ activeView: 'ORIGINAL', cutout: null });
+    });
+
+    it('(u) toplu kapatmanın yetişmediği hiç denenmemiş kesik görüntü deneme başında kapanır', async () => {
+      const ids = [await acceptedCutout(), await acceptedCutout()].sort();
+      const crashed = await acceptedCutout();
+      await prisma.wardrobeItem.update({ where: { id: crashed }, data: { cutoutOpenAttempts: 2 } });
+      await holdBrake(1);
+      // Kapatma ilk kayıttan sonra kesilir (süreç ölümü; 20 sınırını aşan kayıtla aynı durum).
+      await handleItemCutout(
+        counting(() => false),
+        { data: { itemId: crashed }, retryCount: 2 },
+      );
+      expect((await row(ids[0]!)).cleanupStatus).toBe('FAILED');
+      expect((await row(ids[1]!)).cleanupStatus).toBe('PENDING');
+
+      await handleItemCutout(counting(), { data: { itemId: ids[1]! }, retryCount: 0 });
+      expect(calls).toBe(0);
+      expect(await row(ids[1]!)).toMatchObject({ status: 'READY', cleanupStatus: 'FAILED' });
+      expect(await opsCount(prisma, 'cleanup_failed_crash_user')).toBe(2);
+      expect(await counter(prisma, RULES.uploadCrashDay.name)).toBe(2);
+      expect(await counter(prisma, RULES.uploadFailedDay.name)).toBe(0);
     });
   });
 

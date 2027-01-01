@@ -8,7 +8,6 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import {
-  ActivityIndicator,
   FlatList,
   Pressable,
   RefreshControl,
@@ -26,6 +25,7 @@ import { Icon } from '../../components/Icon.tsx';
 import { MessageBox } from '../../components/MessageBox.tsx';
 import { Toast, useToast } from '../../components/Toast.tsx';
 import { IconButton } from '../../components/TopBar.tsx';
+import { useNextPage } from '../../query/useNextPage.ts';
 import { useTheme } from '../../theme/theme.ts';
 import { radius, sizes, spacing, typography } from '../../theme/tokens.ts';
 import { intake } from '../../upload/intake.ts';
@@ -35,6 +35,7 @@ import { FilterSheet } from '../../wardrobe/FilterSheet.tsx';
 import { WardrobeCard } from '../../wardrobe/WardrobeCard.tsx';
 import {
   EMPTY_FILTER,
+  WARDROBE_KEYS,
   bulkUpdate,
   isFilterEmpty,
   markAllClean,
@@ -46,6 +47,7 @@ import { takeFlash } from '../../wardrobe/flash.ts';
 import { takePendingWardrobeFilter } from '../../wardrobe/pendingFilter.ts';
 import { refreshWardrobe, useWardrobeList, useWardrobeStats } from '../../wardrobe/hooks.ts';
 import { TAGGING_TEXTS, WARDROBE_TEXTS as T } from '../../wardrobe/texts.ts';
+import { PageFooter } from '../../wear/components.tsx';
 
 const COLUMNS = 3;
 const GRID_GAP = spacing.sm;
@@ -95,6 +97,7 @@ export default function WardrobeScreen() {
   const toast = useToast();
 
   const list = useWardrobeList(filter);
+  const more = useNextPage(WARDROBE_KEYS.list(filter), list);
   const stats = useWardrobeStats();
   const queue = useUploadQueue();
   const items = useMemo(() => list.data?.pages.flatMap((page) => page.items) ?? [], [list.data]);
@@ -297,15 +300,18 @@ export default function WardrobeScreen() {
         ListHeaderComponent={header}
         ListEmptyComponent={<FilterEmpty preset={preset} onClear={() => setFilter(EMPTY_FILTER)} />}
         ListFooterComponent={
-          list.isFetchingNextPage ? <ActivityIndicator style={styles.more} /> : undefined
+          <PageFooter
+            loading={more.loading}
+            error={more.error}
+            onRetry={more.retry}
+            testID="wardrobe-next"
+          />
         }
         onEndReachedThreshold={0.5}
-        onEndReached={() => {
-          if (list.hasNextPage && !list.isFetchingNextPage) void list.fetchNextPage();
-        }}
+        onEndReached={more.onEndReached}
         refreshControl={
           <RefreshControl
-            refreshing={list.isRefetching && !list.isFetchingNextPage}
+            refreshing={list.isRefetching && !more.loading}
             onRefresh={() => void refreshWardrobe(client)}
           />
         }
@@ -582,7 +588,6 @@ const styles = StyleSheet.create({
   dirtyText: { ...typography.small },
   grid: { padding: spacing.lg, paddingTop: spacing.sm },
   row: { gap: GRID_GAP },
-  more: { marginVertical: spacing.lg },
   padded: { padding: spacing.lg },
   skeleton: {
     flexDirection: 'row',

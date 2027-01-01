@@ -5,6 +5,7 @@
 import { convertCodesToDecoy } from '../auth/codes.ts';
 import { trimClientErrors } from '../client-errors/store.ts';
 import type { PrismaClient } from '../db.ts';
+import { errorLogFields } from '../errors.ts';
 import { DAY_MS, type Clock } from '../lib/clock.ts';
 import { withTx } from '../lib/tx.ts';
 import type { MediaStorage } from '../media/storage.ts';
@@ -18,7 +19,7 @@ import {
   sweepStaleCutouts,
 } from './media-sweep.ts';
 import { JOBS } from './queues.ts';
-import type { JobDefinition, JobLogger } from './registry.ts';
+import type { JobDefinition, JobLogger, OnRecordError } from './registry.ts';
 
 export interface CleanupDeps {
   prisma: PrismaClient;
@@ -47,6 +48,7 @@ export async function deleteExpiredRateLimitCounters(
 export async function cleanupUnverifiedAccounts(
   deps: CleanupDeps,
   cutoff: Date,
+  onError?: OnRecordError,
 ): Promise<{ accounts: number; failedAccounts: number; usernames: number }> {
   const candidates = await deps.prisma.$queryRaw<{ id: string }[]>`
     SELECT u.id FROM users u JOIN usernames n ON n.username_key = u.username_key
@@ -67,9 +69,10 @@ export async function cleanupUnverifiedAccounts(
         return true;
       });
       if (deleted) accounts++;
-    } catch {
+    } catch (err) {
       // Yalnız bu hesap geri alınır; sonraki saatte yeniden adaydır. Kimlik loglanmaz.
       failedAccounts++;
+      onError?.(err);
     }
   }
   const usernames = await deps.prisma.$executeRaw`
@@ -86,18 +89,41 @@ export async function runCleanupHourly(deps: CleanupDeps): Promise<void> {
   const step = async (name: string, fn: () => Promise<object>, message: string) => {
     try {
       deps.log.info(await fn(), message);
-    } catch {
+    } catch (err) {
+      deps.log.error(
+        { job: JOBS.cleanupHourly, step: name, err: errorLogFields(err) },
+        'Temizlik adımı başarısız',
+      );
       failures.push(name);
     }
   };
+  // Kayıt başına hata öbür kayıtları durdurmaz (K5 K-1); varsa adım başarısız sayılır. Adım başına tek
+  // satır: ilk hatanın türü ve hatalı kayıt sayısı (A30).
+  const perRecord =
+    <R extends object>(name: string, fn: (onError: OnRecordError) => Promise<R>) =>
+    async () => {
+      const errors: unknown[] = [];
+      try {
+        return await fn((err) => errors.push(err));
+      } finally {
+        if (errors.length > 0) {
+          deps.log.error(
+            {
+              job: JOBS.cleanupHourly,
+              step: name,
+              records: errors.length,
+              err: errorLogFields(errors[0]),
+            },
+            'Temizlik adımında işlenemeyen kayıt var',
+          );
+          failures.push(name);
+        }
+      }
+    };
 
   await step(
     'unverified_accounts',
-    async () => {
-      const result = await cleanupUnverifiedAccounts(deps, now);
-      if (result.failedAccounts > 0) failures.push('unverified_accounts');
-      return result;
-    },
+    perRecord('unverified_accounts', (onError) => cleanupUnverifiedAccounts(deps, now, onError)),
     'Doğrulanmamış hesaplar ve ad ayırmaları temizlendi',
   );
   await step(
@@ -139,37 +165,39 @@ export async function runCleanupHourly(deps: CleanupDeps): Promise<void> {
 
   if (deps.media) {
     const sweep = { prisma: deps.prisma, clock: deps.clock, ...deps.media };
-    // Kayıt başına hata öbür kayıtları durdurmaz (K5 K-1); varsa adım başarısız sayılır.
-    const perRecord =
-      <R extends { errors: number }>(name: string, fn: () => Promise<R>) =>
-      async () => {
-        const result = await fn();
-        if (result.errors > 0) failures.push(name);
-        return result;
-      };
     await step(
       'processing_items',
-      perRecord('processing_items', () => sweepProcessingItems(sweep, now)),
+      perRecord('processing_items', (onError) => sweepProcessingItems(sweep, now, onError)),
       'İşlenemeyen parçalar süpürüldü',
     );
     await step(
       'processing_shares',
-      perRecord('processing_shares', () => sweepProcessingShares(sweep, now)),
+      perRecord('processing_shares', (onError) => sweepProcessingShares(sweep, now, onError)),
       'İşlenemeyen paylaşımlar süpürüldü',
     );
     await step(
       'stale_cutouts',
-      perRecord('stale_cutouts', () => sweepStaleCutouts(sweep, now)),
+      perRecord('stale_cutouts', (onError) => sweepStaleCutouts(sweep, now, onError)),
       'Yarım kalan kesik görüntüler süpürüldü',
     );
     await step(
       'cleanup_timeouts',
-      perRecord('cleanup_timeouts', () => sweepCleanupTimeouts(sweep, now)),
+      perRecord('cleanup_timeouts', (onError) => sweepCleanupTimeouts(sweep, now, onError)),
       'Süresi dolan temizlemeler kapatıldı',
     );
     await step(
       'scratch_files',
-      () => sweepScratchFiles(sweep, now),
+      async () => {
+        const { files, failures: codes } = await sweepScratchFiles(sweep, now);
+        // İş başarısız sayılmaz: kalan dosya sonraki saatte yeniden adaydır.
+        if (Object.keys(codes).length > 0) {
+          deps.log.error(
+            { job: JOBS.cleanupHourly, reason: 'scratch_remove_failed', codes },
+            'Eski yükleme veya ara dosyaları silinemedi',
+          );
+        }
+        return { files };
+      },
       'Eski yükleme ve ara dosyaları silindi',
     );
   }

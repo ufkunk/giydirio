@@ -1,7 +1,7 @@
 // Paylaşım fotoğrafı ve parça kopyaları (sözleşme 9.1, mimari 6.5): kendi paylaşımlarım
 // `cachePolicy="disk"`, arkadaşlarınkiler `cachePolicy="memory"` (diske yazılmaz; bağlantısızken
 // akışta yer tutucu). Oturum yoksa istek yapılmaz. Önbellek anahtarı sahibin kimliğini içerir;
-// çıkışta disk ve bellek önbelleği silinir (ItemImage.tsx temizleyicisi).
+// çıkışta disk ve bellek önbelleği silinir (imageCache.ts).
 import type { MediaRef, MediaSize } from '@kombin/contract';
 import { Image } from 'expo-image';
 import { StyleSheet, View, type ImageStyle, type StyleProp, type ViewStyle } from 'react-native';

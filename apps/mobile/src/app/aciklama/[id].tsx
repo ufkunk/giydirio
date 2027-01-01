@@ -28,7 +28,7 @@ import { FieldMessage } from '../../components/TextField.tsx';
 import { ShareImage } from '../../media/ShareImage.tsx';
 import { StateBlock } from '../../outfit/StateBlock.tsx';
 import { SHARE_KEYS, fetchShare, patchShareCaption } from '../../share/api.ts';
-import { findShare, updateShareEverywhere } from '../../share/hooks.ts';
+import { findShare, restartShareRefreshes, updateShareEverywhere } from '../../share/hooks.ts';
 import { COMPOSE_TEXTS, EDIT_TEXTS as T, FEED_TEXTS, relativeTime } from '../../share/texts.ts';
 import { useTheme } from '../../theme/theme.ts';
 import { radius, sizes, spacing, typography } from '../../theme/tokens.ts';
@@ -156,6 +156,7 @@ function EditForm({ share, onDone }: { share: Share; onDone: () => void }) {
       const updated = await patchShareCaption(share.id, normalized);
       updateShareEverywhere(client, share.id, (item) => ({ ...item, caption: updated.caption }));
       client.setQueryData(SHARE_KEYS.share(share.id), updated);
+      restartShareRefreshes(client, share.id);
       setSaving(false);
       onDone();
     } catch (error) {

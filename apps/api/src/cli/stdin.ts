@@ -1,5 +1,7 @@
 // Sunucu komutlarında standart girdiden metin okuma (K10, deploy.md 12.3: konteyner kökü salt okunur,
-// sunucu klasörü bağlanmaz; dosya `docker compose exec -T ... < dosya` ile verilir).
+// sunucu klasörü bağlanmaz; dosya `docker compose run --rm --no-deps -T kombin-api ... < dosya` ile
+// verilir). `-T` konteynerde terminal açmaz: `< dosya` unutulursa `isTTY` boştur, aşağıdaki terminal
+// denetimi tutmaz ve komut girdi bekler (Ctrl+C).
 import type { Readable } from 'node:stream';
 
 /** Yasaklı kelime listesi için üst sınır (satır başına en çok ~80 bayt × ~13.000 terim). */

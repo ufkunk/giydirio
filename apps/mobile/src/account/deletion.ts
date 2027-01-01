@@ -1,5 +1,5 @@
-// Hesap silme (Y-08; KOMBIN-HESAP-05, sözleşme 5.8 / 6.7) için ekranlar arası durum. Hepsi yalnız
-// bellektedir.
+// Hesap silme (Y-08; KOMBIN-HESAP-05, sözleşme 5.8 / 6.7) için ekranlar arası durum. Yalnız
+// bellektedir (sonucu gelmemiş silme denemesi hariç).
 // - Silme penceresi (`AccountDeletionHost`): S-02 Güncelle, S-05 Yasal kabul ve S-06 Askı ekranlarındaki
 //   "Hesabımı sil" bunu açar (o ekranlar tek ekranlık dallardır, yığına ekran eklenmez). Y-01'den
 //   açılan Y-08 ise yığındaki `hesap-sil` ekranıdır; ikisi aynı formu (`AccountDeletionView`) çizer.
@@ -11,13 +11,29 @@
 //   `401`'iyle kesilmez; sonucu belirsizken (sürüyor, süre doldu, bağlantı koptu) o oturumun aldığı
 //   `401` "hesap silindi" sayılır ve bütün yerel veri silinir (yalnız jeton değil). İstek sürerken
 //   ve sonucu belirsizken form açıksa yükleme / paylaşım kuyrukları duraklatılır.
-import type { QueryClient } from '@tanstack/react-query';
+// - Deneme uygulama kapanınca unutulmaz: jetonu güvenli depoda durur (`deletionAttempt`), açılışta
+//   yalnız aynı jetonla açılan oturuma bağlanır. Yeni çalıştırmada `GET /me` başarılı olursa hesap
+//   duruyordur, deneme unutulur.
+import { matchQuery, type QueryClient } from '@tanstack/react-query';
 import { useSyncExternalStore } from 'react';
 import { ApiError } from '../api/errors.ts';
 import { appQueryClient } from '../query/queryClient.ts';
-import { getSessionState, onSignedOut, onUnauthorized } from '../session/session.ts';
+import {
+  SECURE_KEYS,
+  deleteSecure,
+  readSecure,
+  writeSecure,
+  type SecureRead,
+} from '../session/secureStorage.ts';
+import {
+  getSessionState,
+  getSessionToken,
+  onSignedOut,
+  onUnauthorized,
+} from '../session/session.ts';
+import { runSessionTask } from '../session/sessionEnd.ts';
 import { setSuspension } from '../session/suspension.ts';
-import { signOutLocally } from '../session/userData.ts';
+import { ME_QUERY_KEY, endDeletedSession, readQueueOwner } from '../session/userData.ts';
 
 export type DeletionMode = 'session' | 'identifier';
 
@@ -73,6 +89,8 @@ interface Attempt {
   afterUncertain: boolean;
   /** İstek sürerken bu oturum `401` aldı (sunucu oturumları sildi). */
   sawUnauthorized: boolean;
+  /** Önceki çalıştırmadan kalan deneme. */
+  restored?: boolean;
 }
 
 let attempt: Attempt | null = null;
@@ -120,6 +138,49 @@ export function registerDeletionForm(): () => void {
     });
 }
 
+/** Oturum sırasında çalışır: çıkış ve yeni giriş kaydı sildikten sonra yeniden yazılamaz. */
+function rememberAttempt(token: string): void {
+  void runSessionTask(async () => {
+    if (getSessionToken() !== token) return;
+    await writeSecure(SECURE_KEYS.deletionAttempt, token).catch(() => undefined);
+  });
+}
+
+function forgetAttempt(token: string): void {
+  void runSessionTask(async () => {
+    if ((await readSecure(SECURE_KEYS.deletionAttempt)) !== token) return;
+    await deleteSecure(SECURE_KEYS.deletionAttempt);
+  });
+}
+
+/** Açılışta bir kez, oturum açıldıktan sonra. */
+export async function restoreDeletionAttempt(): Promise<void> {
+  const token = getSessionToken();
+  if (token === null) return;
+  const saved = await readSecure(SECURE_KEYS.deletionAttempt);
+  if (saved === null) return;
+  if (saved !== token) {
+    await deleteSecure(SECURE_KEYS.deletionAttempt);
+    return;
+  }
+  setAttempt({
+    id: nextAttemptId++,
+    token,
+    inFlight: false,
+    afterUncertain: true,
+    sawUnauthorized: false,
+    restored: true,
+  });
+}
+
+appQueryClient.getQueryCache().subscribe((event) => {
+  if (!attempt?.restored || event.type !== 'updated') return;
+  if (event.action.type !== 'success' || event.action.manual) return;
+  if (!matchQuery({ queryKey: ME_QUERY_KEY, exact: true }, event.query)) return;
+  forgetAttempt(attempt.token);
+  setAttempt(null);
+});
+
 export type SessionDeletionResult = { kind: 'deleted' } | { kind: 'error'; error: unknown };
 
 /**
@@ -132,6 +193,7 @@ export type SessionDeletionResult = { kind: 'deleted' } | { kind: 'error'; error
  * - Süre / bağlantı (401 yok): belirsiz; "Tekrar dene" bekler. Bu arada o oturumun aldığı bir 401
  *   (form kapalı olsa da) "silindi" sayılır.
  * - Diğer hatalar (yanlış şifre, 429…): hesap silinmedi.
+ * Yanıt gelene kadar başka bir giriş yapıldıysa sonuç ne olursa olsun yeni oturuma dokunulmaz.
  */
 export async function deleteAccountInSession(
   client: QueryClient,
@@ -149,6 +211,8 @@ export async function deleteAccountInSession(
   const id = nextAttemptId++;
   const afterUncertain = attempt !== null && attempt.token === token && !attempt.inFlight;
   setAttempt({ id, token, inFlight: true, afterUncertain, sawUnauthorized: false });
+  rememberAttempt(token);
+  const owner = readQueueOwner();
   try {
     await request();
   } catch (error) {
@@ -158,16 +222,19 @@ export async function deleteAccountInSession(
     const own401 = error instanceof ApiError && error.status === 401;
     const uncertain = !(error instanceof ApiError);
     if ((own401 && current.afterUncertain) || (uncertain && current.sawUnauthorized)) {
-      await finishAccountDeletion(client);
+      await finishAccountDeletion(client, token, owner);
       return { kind: 'deleted' };
     }
-    setAttempt(uncertain ? { ...current, inFlight: false } : null);
+    const now = getSessionToken();
+    const replaced = now !== null && now !== token;
+    setAttempt(uncertain && !replaced ? { ...current, inFlight: false } : null);
+    if (!uncertain) forgetAttempt(token);
     // Oturum bu arada düştüyse oturumlu pencere kalmaz.
     if (getSessionState().status !== 'signedIn' && dialog.get() === 'session') dialog.set(null);
     return { kind: 'error', error };
   }
   if (attempt !== null && attempt.id !== id) return { kind: 'deleted' };
-  await finishAccountDeletion(client);
+  await finishAccountDeletion(client, token, owner);
   return { kind: 'deleted' };
 }
 
@@ -175,21 +242,33 @@ export async function deleteAccountInSession(
  * Sunucu `204` dedikten (ya da belirsiz denemeden sonra `401` geldikten) sonra: bütün yerel veri
  * (jeton, kalıcı önbellek, medya önbelleği, yükleme ve paylaşım kuyrukları, askı durumu) silinir;
  * kök yerleşim H-01'i açar ve başarı kutusu görünür. Sunucuda oturumlar zaten silindi; çıkış isteği
- * (5.5) gönderilmez.
+ * (5.5) gönderilmez. `token`: silinen oturum (5.8'de `null`); `owner`: istek yola çıkarken
+ * kuyrukların sahibi. Arada başka bir giriş yapıldıysa yeni oturuma, verisine, kuyruğuna ve ekranına
+ * dokunulmaz.
  */
-export async function finishAccountDeletion(client: QueryClient): Promise<void> {
-  setAttempt(null);
-  notice.set(true);
-  dialog.set(null);
-  await signOutLocally(client);
-  setSuspension(null);
+export async function finishAccountDeletion(
+  client: QueryClient,
+  token: string | null,
+  owner: Promise<SecureRead> = readQueueOwner(),
+): Promise<void> {
+  const finished = attempt?.id;
+  const current = getSessionToken();
+  if (current === null || current === token) {
+    notice.set(true);
+    dialog.set(null);
+  }
+  const cleared = await endDeletedSession(client, token, owner);
+  // Temizlikten sonra: duraklatma önce kalksaydı kuyruklar silinen hesapla ağa çıkardı.
+  if (attempt?.id === finished) setAttempt(null);
+  if (cleared) setSuspension(null);
+  else notice.set(false);
 }
 
 onUnauthorized((tokenUsed) => {
   if (attempt !== null && attempt.token === tokenUsed) {
     // İstek sürüyor: karar yanıt gelince (deleteAccountInSession). Sonuç belirsizdi: silindi.
     if (attempt.inFlight) attempt = { ...attempt, sawUnauthorized: true };
-    else void finishAccountDeletion(appQueryClient);
+    else void finishAccountDeletion(appQueryClient, tokenUsed);
     return;
   }
   // Oturum düştü: açık oturumlu silme penceresi kalmaz (giriş ekranı açılır).

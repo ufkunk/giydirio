@@ -3,6 +3,34 @@
 // Maketlerde olmayan türetmeler requirements "Ek: Onaylı arayüz metinleri (Y1j)" ile onaylıdır.
 import { ERROR_CODES } from '@kombin/contract';
 
+/** Kuyrukta bekleyen varsa (maket cümleleri; yalnız paylaşım hâli türetme). */
+function countedPending(uploads: number, shares: number): string | null {
+  if (uploads > 0 && shares > 0) {
+    return `Yüklenmeyi bekleyen ${uploads} fotoğrafın ve gönderilmeyi bekleyen ${shares} paylaşımın var. Çıkış yaparsan yüklenmeden silinir; paylaşım sonradan yapılamaz.`;
+  }
+  if (uploads > 0) {
+    return `Yüklenmeyi bekleyen ${uploads} fotoğrafın var. Çıkış yaparsan yüklenmeden silinir.`;
+  }
+  if (shares > 0) {
+    return `Gönderilmeyi bekleyen ${shares} paylaşımın var. Çıkış yaparsan paylaşım sonradan yapılamaz.`;
+  }
+  return null;
+}
+
+// Okunamayan kuyruğun adetsiz cümleleri (KOMBIN-HESAP-02 "Kuyruk okunamadıysa").
+// Onaylı: karar 79, S-306.
+const UNREADABLE_PENDING = {
+  uploads: 'Yüklenmeyi bekleyen fotoğrafların olabilir. Çıkış yaparsan yüklenmeden silinir.',
+  shares: 'Gönderilmeyi bekleyen paylaşımın olabilir. Çıkış yaparsan paylaşım sonradan yapılamaz.',
+  both: 'Yüklenmeyi bekleyen fotoğrafların ve gönderilmeyi bekleyen paylaşımın olabilir. Çıkış yaparsan yüklenmeden silinir; paylaşım sonradan yapılamaz.',
+} as const;
+
+function unreadablePending(uploads: boolean, shares: boolean): string | null {
+  if (uploads && shares) return UNREADABLE_PENDING.both;
+  if (uploads) return UNREADABLE_PENDING.uploads;
+  return shares ? UNREADABLE_PENDING.shares : null;
+}
+
 export const SETTINGS_TEXTS = {
   // Y-01
   title: 'Ayarlar',
@@ -100,18 +128,13 @@ export const SETTINGS_TEXTS = {
     'Bağlantı yok. Bu telefondan çıkış yapılacak; sunucudaki oturum süresi dolunca kapanır.',
   signOutBusy: 'Çıkılıyor',
   cancel: 'Vazgeç',
-  /** Kuyrukta bekleyen varsa (maket cümleleri; yalnız paylaşım hâli türetme). */
-  pendingWarning: (uploads: number, shares: number): string | null => {
-    if (uploads > 0 && shares > 0) {
-      return `Yüklenmeyi bekleyen ${uploads} fotoğrafın ve gönderilmeyi bekleyen ${shares} paylaşımın var. Çıkış yaparsan yüklenmeden silinir; paylaşım sonradan yapılamaz.`;
-    }
-    if (uploads > 0) {
-      return `Yüklenmeyi bekleyen ${uploads} fotoğrafın var. Çıkış yaparsan yüklenmeden silinir.`;
-    }
-    if (shares > 0) {
-      return `Gönderilmeyi bekleyen ${shares} paylaşımın var. Çıkış yaparsan paylaşım sonradan yapılamaz.`;
-    }
-    return null;
+  /** `null` sayı: o kuyruk okunamadı. İki cümle gerekirse önce adetli olan yazılır. */
+  pendingWarning: (uploads: number | null, shares: number | null): string | null => {
+    const sentences = [
+      countedPending(uploads ?? 0, shares ?? 0),
+      unreadablePending(uploads === null, shares === null),
+    ].filter((sentence) => sentence !== null);
+    return sentences.length > 0 ? sentences.join(' ') : null;
   },
 
   // Y-08
@@ -134,6 +157,9 @@ export const SETTINGS_TEXTS = {
     `Kullanıcı adın${username ? ` (@${username})` : ''} başkası alamasın diye saklanır. Yaptığın şikayetler adsız kalır. Hakkındaki şikayet kayıtları kilitli kullanıcı adıyla kalır. Silinen veriler yedeklerden 7 gün içinde düşer; yedekleme arızasında bu süre uzayabilir.`,
   identifierLabel: 'E-posta veya kullanıcı adı',
   passwordLabel: 'Şifre',
+  /** Oturumsuz formda bekleyen iş uyarısı (karar 78): kuyruk başka hesabın olabilir, adet yazılmaz. */
+  deletePendingSignedOut:
+    'Bu telefonda gönderilmeyi bekleyen fotoğraf veya paylaşım var. Hesabını silersen, başka bir hesaba ait olsalar da hepsi gönderilmeden silinir.',
   suspendedWarning: 'Hesabın askıdayken silinirse aynı e-postayla 1 yıl yeni hesap açılamaz.',
   deleteConfirm: 'Hesabımın ve bütün verilerimin kalıcı olarak silineceğini anladım.',
   deleteButton: 'Hesabımı kalıcı olarak sil',

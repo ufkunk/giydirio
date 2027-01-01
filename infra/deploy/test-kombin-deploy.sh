@@ -9,7 +9,7 @@
 # deposunun kökünde (PowerShell veya Git Bash):
 #   docker run --rm --network none -v "${PWD}/infra://infra:ro" python:3-slim bash //infra/deploy/test-kombin-deploy.sh
 # (python:3-slim yerine python3 ve bash içeren herhangi bir Debian/Ubuntu imajı olur; ağ gerekmez.)
-# Beklenen son satır: "SONUC: 59 gecti, 0 kaldi".
+# Beklenen son satır: "SONUC: 60 gecti, 0 kaldi".
 set -uo pipefail
 S=/infra/deploy/kombin-deploy.sh
 pass=0
@@ -70,7 +70,11 @@ case $1 in
       done < "$f/concurrent-add"
     fi
     ;;
-  ps) cat "$f/ps" 2> /dev/null ;;
+  ps)
+    # Gerçek docker gibi en yeni önce: tek seferlik `run` konteyneri yalnız oneoff=False süzgeciyle elenir.
+    if [[ -f $f/oneoff && $* != *'label=com.docker.compose.oneoff=False'* ]]; then cat "$f/oneoff"; fi
+    cat "$f/ps" 2> /dev/null
+    ;;
   inspect) [[ -f $f/started ]] || exit 1; cat "$f/started" ;;
   network)
     case $2 in
@@ -333,6 +337,12 @@ check "temizlik: current, previous ve son basarili 3 surum kalir" \
   "$(sed -n 's/^kombin-api:\([0-9a-f]*\) .*/\1/p' "$F/tags" | sort | tr '\n' ' ' | sed 's/ $//')"
 check "temizlik: tomodachi ve diger imajlara dokunulmaz" 2 "$(grep -cE '^(tomodachi-api|postgres):' "$F/tags")"
 rm -f "$T/state/current" "$T/state/previous" "$T/state/history"
+
+# 7b) Sunucu komutu konteyneri (`kdc run`) çalışırken api/worker doğru bulunur -----------------------
+reset
+echo asilapi > "$F/ps"
+echo tekseferlik > "$F/oneoff"
+check "container_of: tek seferlik run konteyneri secilmez" asilapi "$(fn container_of kombin-api)"
 
 # 8) Yasak komutlar (mimari 3.7: Kombin başka projelere dokunmaz) --------------------------------
 grep -v '^[[:space:]]*#' "$S" | grep -Eq 'docker (image|system|volume|network|builder) prune|compose[^|]* down|network rm'

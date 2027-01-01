@@ -4,11 +4,12 @@
 // Durumlar:
 // - `loading`: açılışta güvenli depo okunuyor.
 // - `signedOut`: jeton yok (ilk açılış, çıkış sonrası).
-// - `expired`: jeton `401` ile düştü (süre doldu, şifre sıfırlandı, askı). Önbellek ve sahibi
-//   etiketi SİLİNMEZ; sonraki girişte kimlik karşılaştırılır (mimari 8.5, userData.ts).
+// - `expired`: jeton `401` ile düştü (süre doldu, şifre sıfırlandı, askı). Önbellekler hemen silinir,
+//   gönderilmemiş kuyruklar sahibinin etiketiyle en çok 7 gün bekler (S-300; userData.ts).
 // - `signedIn`: jeton var.
 import { useSyncExternalStore } from 'react';
-import { SECURE_KEYS, deleteSecure, readSecure, writeSecure } from './secureStorage.ts';
+import { SECURE_KEYS, deleteSecure, readSecureResult, writeSecure } from './secureStorage.ts';
+import { runSessionTask, writeSessionEnd } from './sessionEnd.ts';
 
 export type SessionStatus = 'loading' | 'signedOut' | 'expired' | 'signedIn';
 
@@ -63,11 +64,19 @@ export function useSession(): SessionState {
   return useSyncExternalStore(subscribeSession, getSessionState, getSessionState);
 }
 
-/** Açılışta bir kez: güvenli depodaki jetonu okur. */
-export async function loadSession(): Promise<SessionState> {
-  const token = await readSecure(SECURE_KEYS.sessionToken);
-  setState(token ? { status: 'signedIn', token } : { status: 'signedOut', token: null });
-  return state;
+/**
+ * Açılışta bir kez: güvenli depodaki jetonu okur. `readable: false`: depo okunamadı, jeton olabilir;
+ * bu açılışta oturum yok sayılır ama bitmiş gibi silinmez.
+ */
+export async function loadSession(): Promise<{ readable: boolean }> {
+  const read = await readSecureResult(SECURE_KEYS.sessionToken);
+  if (read.ok && read.value) setState({ status: 'signedIn', token: read.value });
+  else markSignedOut();
+  return { readable: read.ok };
+}
+
+export function markSignedOut(): void {
+  setState({ status: 'signedOut', token: null });
 }
 
 /**
@@ -90,20 +99,24 @@ export async function storeSessionToken(token: string): Promise<{ persisted: boo
 /**
  * Oturumlu bir istek `401` aldı (sözleşme 1.2 "İstemcinin 401 davranışı"). `tokenUsed` isteğin
  * gönderildiği jetondur; jeton bu arada değiştiyse (yeni giriş) eski isteğin `401`'i yok sayılır.
- * İlk `401`'de jeton silinir ve dinleyiciler (istek/sorgu iptali) çalışır; sonrakiler etkisizdir.
+ * İlk `401`'de düşme anı kaydedilir, jeton silinir ve dinleyiciler (istek iptali, önbellek
+ * temizliği) çalışır; sonrakiler etkisizdir.
  */
 export function handleUnauthorized(tokenUsed: string | null): void {
   if (tokenUsed === null || state.token !== tokenUsed) return;
   setState({ status: 'expired', token: null });
-  void deleteSecure(SECURE_KEYS.sessionToken);
+  const at = Date.now();
+  void runSessionTask(async () => {
+    await writeSessionEnd({ kind: 'expired', at, seenAt: at });
+    await deleteSecure(SECURE_KEYS.sessionToken);
+  });
   for (const listener of unauthorizedListeners) listener(tokenUsed);
 }
 
-/** Çıkış ve hesap silme: jeton silinir (önbellek temizliği userData.ts'te). */
-export async function clearSessionToken(): Promise<void> {
-  setState({ status: 'signedOut', token: null });
+/** Çıkış ve hesap silme: oturum hemen kapanır (jeton ve veri silme userData.ts'te). */
+export function endSession(): void {
+  markSignedOut();
   for (const listener of signedOutListeners) listener();
-  await deleteSecure(SECURE_KEYS.sessionToken);
 }
 
 /** Yalnız testler için. Modül düzeyindeki `401` dinleyicileri (api/client.ts) korunur. */
