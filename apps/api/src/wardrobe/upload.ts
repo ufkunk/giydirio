@@ -13,11 +13,12 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import sharp, { type Metadata } from 'sharp';
 import type { AppContext } from '../context.ts';
 import { dbErrorSummary, type Tx } from '../db.ts';
-import { ApiError, rateLimitedError, validationError } from '../errors.ts';
+import { ApiError, errorLogFields, rateLimitedError, validationError } from '../errors.ts';
 import { isMultipart, readMultipart } from '../http/multipart.ts';
 import { JOBS } from '../jobs/queues.ts';
 import { withTx } from '../lib/tx.ts';
 import { sniffImageType } from '../media/formats.ts';
+import { fsErrorCode } from '../media/storage.ts';
 import { RULES, UPLOAD_PROCESSING_REJECTION } from '../rate-limit/rules.ts';
 import {
   MULTIPART_TEXT_MAX,
@@ -117,6 +118,21 @@ export async function handleUpload(
   reply: FastifyReply,
   userId: string,
 ): Promise<FastifyReply> {
+  const result = await receiveUpload(ctx, request, userId);
+  if (result === null) return reply.hijack();
+  return sendItem(ctx, reply, userId, result.itemId, result.status);
+}
+
+/**
+ * Yanıt dışındaki her şey; gövde yarıda kesildiyse `null`. `reply` bilerek verilmez: gönderilmiş
+ * `reply`'yi `await` etmek yanıtın bitmesini bekler, `finally` (geçici dosyanın silinmesi, bayt
+ * iadesi) yanıttan sonraya kalırdı. Sözleşme 8.1: geçici dosya yanıt dönmeden silinir.
+ */
+async function receiveUpload(
+  ctx: AppContext,
+  request: FastifyRequest,
+  userId: string,
+): Promise<{ itemId: string; status: 200 | 202 } | null> {
   // 2. Anahtar; kurulum kimliği isteğe bağlı (yoksa veya bozuksa yok sayılır).
   const key = idempotencyKey(request);
   const install = headerUuid(request, HEADERS.installId);
@@ -128,7 +144,7 @@ export async function handleUpload(
     select: { id: true, status: true },
   });
   if (existing && existing.status !== 'FAILED') {
-    return sendItem(ctx, reply, userId, existing.id, 200);
+    return { itemId: existing.id, status: 200 };
   }
 
   // 4. Sınırlar.
@@ -177,7 +193,7 @@ export async function handleUpload(
     if (outcome.kind === 'aborted') {
       // Bağlantı gitti: yanıt yazılmaz.
       request.raw.destroy();
-      return reply.hijack();
+      return null;
     }
     if (outcome.kind === 'systemError') {
       // K5 K-2: disk/izin hatası istemcinin suçu değil; geçici dosya aşağıda silinir, bayt iade edilir.
@@ -268,7 +284,7 @@ export async function handleUpload(
     }
     switch (result.kind) {
       case 'existing':
-        return await sendItem(ctx, reply, userId, result.itemId, 200);
+        return { itemId: result.itemId, status: 200 };
       case 'full':
         throw wardrobeFullError();
       case 'processing':
@@ -277,12 +293,39 @@ export async function handleUpload(
         return await rejectFailureLimit(ctx, result.retryAfterSeconds);
       case 'created':
         keepFile = true;
-        return await sendItem(ctx, reply, userId, result.itemId, 202);
+        return { itemId: result.itemId, status: 202 };
     }
     throw new ApiError('INTERNAL_ERROR');
   } finally {
-    if (!keepFile) await ctx.media.remove(uploadPath).catch(() => {});
-    await reservation.settle(bytesRead);
+    await releaseUpload(ctx, request, keepFile ? null : uploadPath, () =>
+      reservation.settle(bytesRead),
+    );
+  }
+}
+
+/**
+ * Yanıttan önceki temizlik (8.1, 8.10, 12.3): kabul edilmeyen geçici dosyayı siler, okunmayan baytı
+ * iade eder. Hatası belli olmuş yanıtı değiştirmez, yalnız loglanır: silinemeyen dosyayı saatlik
+ * süpürme siler, iade edilemeyen bayt saat sonuna kadar sayılı kalır. Dosya hatasının mesajı yolu
+ * içerdiği için yalnız kodu yazılır.
+ */
+export async function releaseUpload(
+  ctx: Pick<AppContext, 'media'>,
+  request: FastifyRequest,
+  discardPath: string | null,
+  settle: () => Promise<void>,
+): Promise<void> {
+  if (discardPath !== null) {
+    try {
+      await ctx.media.remove(discardPath);
+    } catch (err) {
+      request.log.error({ code: fsErrorCode(err) }, 'Geçici yükleme dosyası silinemedi');
+    }
+  }
+  try {
+    await settle();
+  } catch (err) {
+    request.log.error({ err: errorLogFields(err) }, 'Yükleme baytı iade edilemedi');
   }
 }
 

@@ -2,8 +2,11 @@
 // sayaç okuma ve doğrudan parça ekleme.
 import { randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import sharp from 'sharp';
 import { expect, vi } from 'vitest';
@@ -158,6 +161,75 @@ export async function fillFailuresMidway(
 /** Medya klasöründeki geçici yükleme dosyalarının sayısı. */
 export async function uploadFileCount(storage: MediaStorage): Promise<number> {
   return (await readdir(path.join(storage.root, 'uploads'))).length;
+}
+
+/**
+ * Dosya silmeyi geciktirir: geçici dosya yanıttan sonra siliniyorsa, yanıtın hemen ardından dosya
+ * sayan test ara sıra değil her koşuda düşer (sözleşme 8.1: dosya yanıt dönmeden silinir).
+ */
+export function slowRemove(storage: MediaStorage, ms = 200): void {
+  const remove = storage.remove.bind(storage);
+  vi.spyOn(storage, 'remove').mockImplementation(async (filePath) => {
+    await sleep(ms);
+    return remove(filePath);
+  });
+}
+
+/** Bayt iadesi hep hata veren sınır deposu (gövde parçalı gönderilirse iade gerekir). */
+export function failingRefundStore(prisma: PrismaClient): PgRateLimitStore {
+  const store = new PgRateLimitStore(prisma);
+  vi.spyOn(store, 'subtract').mockRejectedValue(new Error('gizli-iade-hatasi'));
+  return store;
+}
+
+/** Uygulama loglarını satır satır toplar. */
+export function captureLogger() {
+  const lines: string[] = [];
+  const stream = new Writable({
+    write(chunk: Buffer, _enc, done) {
+      lines.push(chunk.toString('utf8'));
+      done();
+    },
+  });
+  return { logger: { level: 'info', stream }, lines };
+}
+
+/**
+ * Gövdenin ilk `sent` baytını gerçek soketle gönderir, sunucu geçici dosyayı açınca bağlantıyı keser
+ * (inject kopmayı taklit etmez). Yanıt geldiyse durum kodu, gelmediyse `closed`.
+ */
+export function abortWhileReading(
+  app: FastifyInstance,
+  storage: MediaStorage,
+  options: {
+    method: 'POST' | 'PUT';
+    path: string;
+    headers: Record<string, string>;
+    payload: Buffer;
+    sent: number;
+  },
+): Promise<'closed' | number> {
+  const { port } = app.server.address() as AddressInfo;
+  return new Promise((resolve) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: options.method,
+      path: options.path,
+      headers: { ...options.headers, 'content-length': String(options.payload.length) },
+    });
+    req.on('response', (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('error', () => resolve('closed'));
+    req.on('close', () => resolve('closed'));
+    req.write(options.payload.subarray(0, options.sent));
+    const close = () => req.destroy();
+    void vi
+      .waitFor(async () => expect(await uploadFileCount(storage)).toBe(1), { timeout: 5_000 })
+      .then(close, close);
+  });
 }
 
 // ---------- Animasyonlu kesik görüntüler (8.10 (p)) ----------

@@ -3,7 +3,7 @@
 # Sahibi: devops. Yalnız atılabilir bir konteynerde root olarak koşulur (paket kurar, kullanıcı ekler).
 # Kombin deposunun kökünde (PowerShell veya Git Bash):
 #   docker run --rm -v "${PWD}/infra://infra:ro" ubuntu:24.04 bash //infra/deploy/test-kombin-server-setup.sh
-# (ubuntu:26.04 ile sudo-rs denenir.) Beklenen son satır: "SONUC: 28 gecti, 0 kaldi".
+# (ubuntu:26.04 ile sudo-rs denenir.) Beklenen son satır: "SONUC: 30 gecti, 0 kaldi".
 set -uo pipefail
 pass=0
 fail=0
@@ -39,9 +39,13 @@ case "$1 $2" in
   'compose version') [[ ${3:-} == --short ]] && echo 2.99.0; exit 0 ;;
   'version --format') echo 28.0.0; exit 0 ;;
   'network inspect') exit 1 ;;
-  'ps -q'*) exit 0 ;;
 esac
-[[ $1 == ps ]] && exit 0
+if [[ $1 == ps ]]; then
+  # /tmp/pg-tekseferlik: tek seferlik `run` konteyneri, yalnız oneoff=False süzgeciyle elenir.
+  if [[ -f /tmp/pg-tekseferlik && $* != *'label=com.docker.compose.oneoff=False'* ]]; then echo tekseferlik; fi
+  if [[ -f /tmp/pg-calisiyor ]]; then echo gercek; fi
+  exit 0
+fi
 exit 1
 EOF
 cat > /usr/local/bin/systemctl << 'EOF'
@@ -97,6 +101,16 @@ sum=$(sha256sum /opt/kombin/.env)
 out=$(bash "$S" --pubkey /tmp/k.pub --domain baska.example.com 2>&1)
 check "ikinci kurulum cikis 0" 0 $?
 check "ikinci kurulumda .env ayni" "$sum" "$(sha256sum /opt/kombin/.env)"
+
+# Zamanlayıcılar yalnız GERÇEK kombin-postgres çalışırken açılır (tek seferlik `run` konteyneri sayılmaz).
+: > /tmp/pg-tekseferlik
+: > /tmp/systemctl-calls
+bash "$S" --pubkey /tmp/k.pub > /dev/null 2>&1
+check "yalniz tek seferlik konteyner varken zamanlayici acilmaz" "0 1" "$? $(grep -q 'enable' /tmp/systemctl-calls; echo $?)"
+: > /tmp/pg-calisiyor
+bash "$S" --pubkey /tmp/k.pub > /dev/null 2>&1
+check "gercek postgres calisirken zamanlayicilar acilir" "0 0" "$? $(grep -q 'enable --now kombin-backup.timer' /tmp/systemctl-calls; echo $?)"
+rm -f /tmp/pg-tekseferlik /tmp/pg-calisiyor
 
 # Tomodachi'nin anahtarıyla aynı anahtar reddedilir.
 mkdir -p /var/lib/tomodachi-deploy/.ssh

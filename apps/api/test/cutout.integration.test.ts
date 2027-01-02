@@ -31,6 +31,7 @@ import {
   cleanupFailure,
   counter,
   cutoutPng,
+  failingRefundStore,
   filePartHead,
   insertItem,
   mediaDeps,
@@ -40,6 +41,8 @@ import {
   request,
   runQueued,
   silentLog,
+  slowPayload,
+  slowRemove,
   solidJpeg,
   upload,
   uploadFileCount,
@@ -260,6 +263,7 @@ describeDb('kesik görüntü uçları (Postgres, K5)', () => {
 
     it('(d) aynı anda iki kesik görüntü: biri 202, biri 200, tek ITEM_CUTOUT satırı ve tek iş', async () => {
       const item = await pendingItem();
+      slowRemove(storage);
       const results = await Promise.all([
         putCutout(h.app, me.token, item.id, cutout, install),
         putCutout(h.app, me.token, item.id, cutout, install),
@@ -271,6 +275,56 @@ describeDb('kesik görüntü uçları (Postgres, K5)', () => {
       expect(await uploadFileCount(storage)).toBe(1);
       await runQueued(h.jobs, deps(), JOBS.itemCutout);
       expect((await row(item.id)).cleanupStatus).toBe('DONE');
+    });
+
+    it('geçersiz gövde gelirken başka gönderim kabul edilirse 200; geçersiz dosya yanıttan önce silinir', async () => {
+      const item = await pendingItem();
+      slowRemove(storage);
+      const before = await counter(prisma, RULES.uploadBytesHour.name);
+      const invalid = multipart({}, { field: 'cutout', data: await cutoutPng(200, 300, false) });
+      const res = await h.app.inject({
+        method: 'PUT',
+        url: `/api/v1/wardrobe/items/${item.id}/cutout`,
+        payload: slowPayload(invalid.payload, async () => {
+          // Bayt ayırması ön okumadan sonradır: istek artık gövdeyi bekliyor.
+          await waitFor(async () => (await counter(prisma, RULES.uploadBytesHour.name)) > before);
+          const accepted = await putCutout(h.app, me.token, item.id, cutout, install);
+          expect(accepted.statusCode, accepted.body).toBe(202);
+        }),
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': invalid.contentType,
+          'x-install-id': install,
+        },
+      });
+      expect(res.statusCode, res.body).toBe(200);
+      expect(await uploadFileCount(storage)).toBe(1); // yalnız kabul edilen kesik görüntü
+      expect((await row(item.id)).cleanupStatus).toBe('PENDING');
+      expect(await prisma.mediaFile.count({ where: { kind: 'ITEM_CUTOUT' } })).toBe(1);
+    });
+
+    it('bayt iadesi hata verirse kabul edilen kesik görüntü 202 kalır', async () => {
+      const item = await pendingItem();
+      await h.app.close();
+      const rateLimitStore = failingRefundStore(prisma);
+      h = await buildAuthApp(prisma, { media: storage, capacity, rateLimitStore });
+      const body = multipart({}, { field: 'cutout', data: cutout });
+      const res = await h.app.inject({
+        method: 'PUT',
+        url: `/api/v1/wardrobe/items/${item.id}/cutout`,
+        payload: slowPayload(body.payload, () => Promise.resolve()),
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'x-install-id': install,
+        },
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      expect(rateLimitStore.subtract).toHaveBeenCalledOnce();
+      expect(h.jobs.of(JOBS.itemCutout)).toHaveLength(1);
+      expect(await uploadFileCount(storage)).toBe(1);
     });
 
     it('(p) animasyonlu WebP (ANIM) ve APNG (acTL) → 422 CUTOUT_INVALID, FAILED, cleanup_failed_rejected', async () => {

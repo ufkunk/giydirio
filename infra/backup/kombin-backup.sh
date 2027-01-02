@@ -171,8 +171,10 @@ fi
 prune
 
 # --- Ön kontrol ------------------------------------------------------------------------------
+# oneoff=False: tek seferlik `kdc run kombin-postgres ...` konteyneri sunucu sanılmasın (soketi yok, pg_dump düşer).
 cid=$(docker ps -q --filter "label=com.docker.compose.project=$PROJECT" \
-  --filter "label=com.docker.compose.service=$DB_SERVICE" | awk 'NR == 1')
+  --filter "label=com.docker.compose.service=$DB_SERVICE" \
+  --filter "label=com.docker.compose.oneoff=False" | awk 'NR == 1')
 [[ -n $cid ]] || die 1 "$DB_SERVICE çalışmıyor (kdc ps)"
 # Medya volume'ü yoksa (ilk yayın api/worker başlamadan, ör. migration'da durduysa) medya boş sayılır:
 # yoksa bir sonraki yayının zorunlu ön yedeği her seferinde kod 7 ile dururdu.

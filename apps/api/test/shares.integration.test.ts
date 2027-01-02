@@ -37,7 +37,9 @@ import {
   truncate,
 } from './helpers.ts';
 import {
+  abortWhileReading,
   counter,
+  failingRefundStore,
   fillFailuresMidway,
   insertItem,
   mediaDeps,
@@ -47,6 +49,7 @@ import {
   runQueued,
   silentLog,
   slowPayload,
+  slowRemove,
   solidJpeg,
   upload,
   uploadFileCount,
@@ -327,6 +330,83 @@ describeDb('paylaşım, akış, beğeni ve bildirimler (Postgres, K7)', () => {
       expect(await prisma.mediaFile.count({ where: { kind: 'SHARE_PHOTO' } })).toBe(1);
     });
 
+    it('eşzamanlı aynı Idempotency-Key: biri 202, biri 200, tek satır; 200 alanın geçici dosyası yanıttan önce silinir', async () => {
+      const { logId } = await bareLog(me.userId);
+      slowRemove(storage);
+      const key = randomUUID();
+      const fields = { wearLogId: logId, itemIds: '[]' };
+      const results = await Promise.all([
+        postShare(me.token, fields, red, key),
+        postShare(me.token, fields, red, key),
+      ]);
+      expect(results.map((r) => r.statusCode).sort()).toEqual([200, 202]);
+      expect(results[0]!.json().share.id).toBe(results[1]!.json().share.id);
+      expect(await prisma.share.count()).toBe(1);
+      expect(await uploadFileCount(storage)).toBe(1); // yalnız kabul edilen dosya
+    });
+
+    it('bayt iadesi hata verirse kabul edilen paylaşım 202 kalır', async () => {
+      const { logId } = await bareLog(me.userId);
+      await h.app.close();
+      const rateLimitStore = failingRefundStore(prisma);
+      h = await buildAuthApp(prisma, {
+        clock: new FakeClock(NOW),
+        media: storage,
+        rateLimitStore,
+      });
+      const body = multipart({ wearLogId: logId, itemIds: '[]' }, { field: 'photo', data: red });
+      const res = await h.app.inject({
+        method: 'POST',
+        url: '/api/v1/shares',
+        payload: slowPayload(body.payload, () => Promise.resolve()),
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'idempotency-key': randomUUID(),
+        },
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      expect(rateLimitStore.subtract).toHaveBeenCalledOnce();
+      expect(h.jobs.of(JOBS.shareProcess)).toHaveLength(1);
+      expect(await uploadFileCount(storage)).toBe(1);
+    });
+
+    it('bağlantı gövde ortasında koparsa paylaşım, iş ve geçici dosya kalmaz; okunmayan bayt iade edilir', async () => {
+      const { logId } = await bareLog(me.userId);
+      await h.app.listen({ port: 0, host: '127.0.0.1' });
+      const body = multipart(
+        { wearLogId: logId, itemIds: '[]' },
+        { field: 'photo', data: Buffer.alloc(1_500_000, 3) },
+      );
+      const sent = 600_000;
+      const result = await abortWhileReading(h.app, storage, {
+        method: 'POST',
+        path: '/api/v1/shares',
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'idempotency-key': randomUUID(),
+        },
+        payload: body.payload,
+        sent,
+      });
+      expect(result).toBe('closed');
+      await vi.waitFor(
+        async () => {
+          expect(await uploadFileCount(storage)).toBe(0);
+          const bytes = await counter(prisma, 'upload_bytes_hour');
+          expect(bytes).toBeGreaterThan(0);
+          expect(bytes).toBeLessThanOrEqual(sent);
+        },
+        { timeout: 5_000 },
+      );
+      expect(await prisma.share.count()).toBe(0);
+      expect(await prisma.mediaFile.count()).toBe(0);
+      expect(h.jobs.of(JOBS.shareProcess)).toHaveLength(0);
+    });
+
     it('yasaklı açıklama 422 BANNED_CONTENT', async () => {
       await prisma.bannedWord.create({ data: { term: 'yasakli', matchMode: 'SUBSTRING' } });
       h.clock.advance(61_000); // yasaklı kelime önbelleği (60 sn)
@@ -603,7 +683,10 @@ describeDb('paylaşım, akış, beğeni ve bildirimler (Postgres, K7)', () => {
       expect(await status(suspect)).toBe('PROCESSING');
       h.jobs.setActive(JOBS.shareProcess, two); // ikinci deneme sürüyor: ilk çökme yine sayılır
       await del(two);
-      await vi.waitFor(async () => expect(await status(suspect)).toBe('FAILED'));
+      // Toplu kapatma yanıttan sonra arka planda sürer; varsayılan 1 sn yavaş CI'da yetmeyebilir.
+      await vi.waitFor(async () => expect(await status(suspect)).toBe('FAILED'), {
+        timeout: 10_000,
+      });
       expect(await totals()).toEqual([2, 3, 2]);
       expect(await h.jobs.countUnsettledDeletions(prisma, me.userId)).toBe(0);
       expect(await status(fresh)).toBe('PROCESSING');

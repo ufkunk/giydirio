@@ -9,7 +9,7 @@
 #   docker run --rm -v //var/run/docker.sock:/var/run/docker.sock \
 #     -v //var/lib/docker/volumes:/var/lib/docker/volumes -v "${PWD}/infra://infra:ro" \
 #     docker:cli sh -c "apk add -q bash rsync coreutils findutils diffutils util-linux > /dev/null && bash /infra/backup/test-kombin-backup-restore.sh"
-# Beklenen son satır: "SONUC: 28 gecti, 0 kaldi".
+# Beklenen son satır: "SONUC: 35 gecti, 0 kaldi".
 set -uo pipefail
 pass=0
 fail=0
@@ -43,7 +43,29 @@ cp /infra/docker-compose.prod.yml "$APP/"
 printf 'KOMBIN_POSTGRES_PASSWORD=deneme%s\n' "$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$APP/.env"
 chmod 600 "$APP/.env"
 dc() { KOMBIN_VERSION=deneme00000a docker compose --project-directory "$APP" -f "$APP/docker-compose.prod.yml" --env-file "$APP/.env" "$@"; }
+# Sahte api/worker: aynı proje ve servis adları, gerçek compose etiketleri (`up` -> oneoff=False,
+# `run` -> oneoff=True); içinde uygulama yok. `init`: sleep SIGTERM'de hemen çıksın.
+SAHTE=/tmp/sahte-uygulama.yml
+cat > "$SAHTE" << 'EOF'
+name: kombin-prod
+x-s: &s
+  image: alpine:3
+  command: ['sleep', '900']
+  init: true
+  network_mode: none
+services:
+  kombin-api: *s
+  kombin-worker: *s
+EOF
+calisiyor() { docker inspect -f '{{.State.Running}}' "$1" 2> /dev/null || echo yok; }
+# Süzgeçsiz ilk kayıt (docker ps en yeni önce): süzgeç olmasa betiğin seçeceği konteyner.
+suzgecsiz() {
+  docker ps -aq --no-trunc --filter label=com.docker.compose.project=kombin-prod \
+    --filter "label=com.docker.compose.service=$1" | awk 'NR == 1'
+}
 temizle() {
+  # Baştaki denetim bu projede hiç konteyner olmadığını gösterdi: hepsi bu denemenindir.
+  docker ps -aq --filter label=com.docker.compose.project=kombin-prod | xargs -r docker rm -f > /dev/null 2>&1 || true
   dc down -v --remove-orphans > /dev/null 2>&1 || true
   docker volume rm kombin_prod_postgres_data kombin_prod_media > /dev/null 2>&1 || true
 }
@@ -101,9 +123,13 @@ bash /infra/backup/kombin-backup.sh --mark-failed > /dev/null 2>&1
 check "--mark-failed (OnFailure birimi) basarisiz yazar" "0 sonuc=basarisiz|cikis=systemd" \
   "$? $(grep -E '^(sonuc|cikis)=' "$KOMBIN_BACKUP_STATUS" | paste -sd '|')"
 
+# 2. yedek, daha yeni bir tek seferlik kombin-postgres konteyneri (kdc run) açıkken alınır.
+tek_pg=$(dc run -d --no-deps kombin-postgres sleep 900 2> /dev/null | tail -n 1)
+check "deneme kosulu: suzgecsiz ilk kombin-postgres tek seferlik olan" "$(docker inspect -f '{{.Id}}' "$tek_pg")" "$(suzgecsiz kombin-postgres)"
 sleep 1
 bash /infra/backup/kombin-backup.sh > /tmp/b2.log 2>&1
-check "2. yedek cikis 0" 0 $?
+check "2. yedek cikis 0 (tek seferlik kombin-postgres acikken)" 0 $?
+docker rm -f "$tek_pg" > /dev/null
 y2=$(son_yedek)
 check "degismeyen dosya sabit baglanti (ayni inode)" \
   "$(stat -c %i "$KOMBIN_BACKUP_DIR/$y1/media/items/p1.webp")" "$(stat -c %i "$KOMBIN_BACKUP_DIR/$y2/media/items/p1.webp")"
@@ -124,10 +150,26 @@ bash /infra/backup/kombin-restore.sh --from "$KOMBIN_BACKUP_DIR/$y2" --confirm k
 check "geri donme: bozuk yedek (saglama) kod 1" 1 $?
 check "bozuk yedekte veri degismedi" 10 "$(sql <<< 'SELECT count(*) FROM deneme;')"
 
+# Çalışan api/worker + onlardan SONRA açılmış tek seferlik konteynerler: geri yükleme gerçek olanları
+# durdurmalı, tek seferliklere dokunmamalı (kombin-restore.sh cid_of, oneoff=False).
+docker compose -f "$SAHTE" up -d > /dev/null 2>&1
+declare -A gercek tek
+for s in kombin-api kombin-worker; do
+  gercek[$s]=$(suzgecsiz "$s")
+  tek[$s]=$(docker inspect -f '{{.Id}}' "$(docker compose -f "$SAHTE" run -d --no-deps "$s" 2> /dev/null | tail -n 1)")
+  check "deneme kosulu: $s gercek + tek seferlik calisiyor, suzgecsiz ilk tek seferlik" "true true ${tek[$s]}" \
+    "$(calisiyor "${gercek[$s]}") $(calisiyor "${tek[$s]}") $(suzgecsiz "$s")"
+done
+
 bash /infra/backup/kombin-restore.sh --from "$KOMBIN_BACKUP_DIR/$y1" --confirm kombin-prod --overwrite --no-start > /tmp/r.log 2>&1
 rc=$?
 check "geri donme --overwrite cikis 0" 0 "$rc"
 [[ $rc == 0 ]] || tail -n 10 /tmp/r.log
+for s in kombin-api kombin-worker; do
+  check "geri donme gercek $s konteynerini durdurur" false "$(calisiyor "${gercek[$s]}")"
+  check "geri donme tek seferlik $s konteynerine dokunmaz" true "$(calisiyor "${tek[$s]}")"
+done
+docker rm -f "${gercek[@]}" "${tek[@]}" > /dev/null 2>&1
 check "satirlar geri geldi" 500 "$(sql <<< 'SELECT count(*) FROM deneme;')"
 check "migration listesi geri geldi" 2 "$(sql <<< 'SELECT count(*) FROM _prisma_migrations;')"
 check "medya yedekteki gibi (p2 geri, yeni silindi, uploads/tmp silindi)" \

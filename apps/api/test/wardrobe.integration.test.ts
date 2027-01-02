@@ -1,6 +1,7 @@
 // K5 gardırop uçları (sözleşme 8.1-8.9) ve yetkili medya sunumu (9.1) gerçek Postgres ile.
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
@@ -38,8 +39,11 @@ import {
   truncate,
 } from './helpers.ts';
 import {
+  abortWhileReading,
+  captureLogger,
   chunkedPayload,
   counter,
+  failingRefundStore,
   fillFailuresMidway,
   filePartHead,
   insertItem,
@@ -50,6 +54,7 @@ import {
   runQueued,
   silentLog,
   slowPayload,
+  slowRemove,
   solidJpeg,
   upload,
   uploadFileCount,
@@ -283,6 +288,81 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
       expect(h.jobs.of(JOBS.itemProcess)).toEqual([{ itemId: again.json().item.id }]);
     });
 
+    it('bayt iadesi hata verirse kabul edilen yükleme 202 kalır; hata mesajı olmadan loglanır', async () => {
+      await h.app.close();
+      const { logger, lines } = captureLogger();
+      h = await buildAuthApp(prisma, {
+        media: storage,
+        logger,
+        rateLimitStore: failingRefundStore(prisma),
+      });
+      const body = multipart({}, { field: 'photo', data: red });
+      const res = await h.app.inject({
+        method: 'POST',
+        url: '/api/v1/wardrobe/items',
+        payload: slowPayload(body.payload, () => Promise.resolve()),
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'idempotency-key': randomUUID(),
+        },
+      });
+      expect(res.statusCode, res.body).toBe(202);
+      expect(h.jobs.of(JOBS.itemProcess)).toHaveLength(1);
+      expect(await uploadFileCount(storage)).toBe(1);
+      const log = lines.join('');
+      expect(log).toContain('Yükleme baytı iade edilemedi');
+      expect(log).not.toContain('gizli-iade-hatasi');
+    });
+
+    it('geçici dosya silinemezse yanıt değişmez (422); yalnız hata kodu loglanır, yol yazılmaz', async () => {
+      await h.app.close();
+      const { logger, lines } = captureLogger();
+      h = await buildAuthApp(prisma, { media: storage, logger });
+      vi.spyOn(storage, 'remove').mockImplementation((file) =>
+        Promise.reject(Object.assign(new Error(`EACCES: unlink '${file}'`), { code: 'EACCES' })),
+      );
+      const res = await upload(h.app, me.token, Buffer.from('bu bir resim değil'));
+      expect(res.statusCode).toBe(422);
+      const line = lines.find((l) => l.includes('Geçici yükleme dosyası silinemedi'));
+      expect(JSON.parse(line!)).toMatchObject({ code: 'EACCES' });
+      const [name] = await readdir(path.join(storage.root, 'uploads'));
+      expect(name).toMatch(/^[0-9a-f]{32}$/);
+      expect(lines.join('')).not.toContain(name);
+    });
+
+    it('bağlantı gövde ortasında koparsa kayıt, iş ve geçici dosya kalmaz; okunmayan bayt iade edilir', async () => {
+      await h.app.listen({ port: 0, host: '127.0.0.1' });
+      const body = multipart({}, { field: 'photo', data: Buffer.alloc(1_500_000, 3) });
+      const sent = 600_000;
+      const result = await abortWhileReading(h.app, storage, {
+        method: 'POST',
+        path: '/api/v1/wardrobe/items',
+        headers: {
+          authorization: `Bearer ${me.token}`,
+          'x-forwarded-for': nextIp(),
+          'content-type': body.contentType,
+          'idempotency-key': randomUUID(),
+        },
+        payload: body.payload,
+        sent,
+      });
+      expect(result).toBe('closed');
+      await vi.waitFor(
+        async () => {
+          expect(await uploadFileCount(storage)).toBe(0);
+          const bytes = await counter(prisma, RULES.uploadBytesHour.name);
+          expect(bytes).toBeGreaterThan(0);
+          expect(bytes).toBeLessThanOrEqual(sent);
+        },
+        { timeout: 5_000 },
+      );
+      expect(await prisma.wardrobeItem.count()).toBe(0);
+      expect(await prisma.mediaFile.count()).toBe(0);
+      expect(h.jobs.of(JOBS.itemProcess)).toHaveLength(0);
+    });
+
     it('413 PAYLOAD_TOO_LARGE: 10 MB + 64 KB üstü gövde', async () => {
       const big = Buffer.alloc(10_551_297 + 1024, 1);
       const res = await upload(h.app, me.token, big);
@@ -348,6 +428,7 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
     });
 
     it('eşzamanlı aynı Idempotency-Key: ilk yüklemede ve FAILED sonrasında biri 202, biri 200, tek satır', async () => {
+      slowRemove(storage);
       const key = randomUUID();
       const first = await Promise.all([
         upload(h.app, me.token, red, { key }),
@@ -1022,10 +1103,14 @@ describeDb('gardırop uçları ve medya (Postgres, K5)', () => {
       expect(await totals()).toEqual({ crash: 1, failed: 1, ops: 1 });
       h.jobs.setActive(JOBS.itemProcess, two.id); // ikinci deneme sürüyor: ilk çökme yine sayılır
       await del(two.id);
-      await vi.waitFor(async () => {
-        const row = await prisma.wardrobeItem.findUniqueOrThrow({ where: { id: suspect.id } });
-        expect(row.status).toBe('FAILED');
-      });
+      // Toplu kapatma yanıttan sonra arka planda sürer; varsayılan 1 sn yavaş CI'da yetmeyebilir.
+      await vi.waitFor(
+        async () => {
+          const row = await prisma.wardrobeItem.findUniqueOrThrow({ where: { id: suspect.id } });
+          expect(row.status).toBe('FAILED');
+        },
+        { timeout: 10_000 },
+      );
       expect(await totals()).toEqual({ crash: 2, failed: 3, ops: 2 });
       expect(
         (await prisma.wardrobeItem.findUniqueOrThrow({ where: { id: fresh.id } })).status,

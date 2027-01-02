@@ -28,6 +28,7 @@ import {
   declaredLength,
   rejectFailureLimit,
   rejectProcessingLimit,
+  releaseUpload,
   uploadLimitHit,
   uploadsPausedError,
   type UploadLimitHit,
@@ -136,10 +137,24 @@ export async function handleShareUpload(
   reply: FastifyReply,
   userId: string,
 ): Promise<FastifyReply> {
+  const result = await receiveShare(ctx, request, userId);
+  if (result === null) return reply.hijack();
+  return sendShare(ctx, reply, userId, result.shareId, result.status);
+}
+
+/**
+ * Yanıt dışındaki her şey; gövde yarıda kesildiyse `null`. Yanıt, geçici dosya silinip bayt iade
+ * edildikten sonra yazılır (gerekçe: wardrobe/upload.ts `receiveUpload`).
+ */
+async function receiveShare(
+  ctx: AppContext,
+  request: FastifyRequest,
+  userId: string,
+): Promise<{ shareId: string; status: 200 | 202 } | null> {
   // 2. Anahtar; aynı anahtarla PROCESSING/READY → 200, gövde okunmaz, sınırlara sayılmaz.
   const key = idempotencyKey(request);
   const existing = await findActiveByKey(ctx.prisma, userId, key);
-  if (existing) return sendShare(ctx, reply, userId, existing, 200);
+  if (existing) return { shareId: existing, status: 200 };
 
   // 3. Sınırlar (parça yüklemeyle ortak sayaçlar) ve saatte 30 yeni paylaşım.
   await consumeUploadFile(ctx, userId);
@@ -181,7 +196,7 @@ export async function handleShareUpload(
     const outcome = read.outcome;
     if (outcome.kind === 'aborted') {
       request.raw.destroy();
-      return reply.hijack();
+      return null;
     }
     if (outcome.kind === 'systemError') {
       request.log.error({ code: outcome.code }, 'Paylaşım geçici dosyası yazılamadı');
@@ -278,7 +293,7 @@ export async function handleShareUpload(
     }
     switch (result.kind) {
       case 'existing':
-        return await sendShare(ctx, reply, userId, result.shareId, 200);
+        return { shareId: result.shareId, status: 200 };
       case 'alreadyShared':
         throw new ApiError('ALREADY_SHARED');
       case 'processing':
@@ -289,11 +304,12 @@ export async function handleShareUpload(
         throw new ApiError('NOT_FOUND');
       case 'created':
         keepFile = true;
-        return await sendShare(ctx, reply, userId, result.shareId, 202);
+        return { shareId: result.shareId, status: 202 };
     }
     throw new ApiError('INTERNAL_ERROR');
   } finally {
-    if (!keepFile) await ctx.media.remove(uploadPath).catch(() => {});
-    await reservation.settle(bytesRead);
+    await releaseUpload(ctx, request, keepFile ? null : uploadPath, () =>
+      reservation.settle(bytesRead),
+    );
   }
 }

@@ -189,7 +189,7 @@ async function remove(deps: QueuesDeps, name: string): Promise<string[]> {
   if (blocking.size > 0) {
     throw new QueuesCommandError(
       `Kombin api/worker çalışıyor (${describeCounts(blocking)} bağlantı); önce ikisi de ` +
-        'durdurulur (deploy.md 14.2), komut `run --rm --no-deps` ile koşulur. Hiçbir şey silinmedi',
+        'durdurulur (deploy.md 14.2), komut `run --rm --no-deps -T` ile koşulur. Hiçbir şey silinmedi',
     );
   }
   const live = await (deps.findLiveInstances ?? (() => defaultLiveInstances(deps.prisma)))();

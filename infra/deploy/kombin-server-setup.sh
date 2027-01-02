@@ -283,8 +283,10 @@ fi
 say "== 8/9 systemd yedek zamanlayıcıları"
 for u in "${UNITS[@]}"; do install_fixed "$SRC/backup/$u" "$UNIT_DIR/$u" 644; done
 systemctl daemon-reload
+# oneoff=False: yalnız tek seferlik `kdc run` konteyneri varken zamanlayıcılar açılmasın.
 pg_running=$(docker ps -q --filter label=com.docker.compose.project=kombin-prod \
-  --filter label=com.docker.compose.service=kombin-postgres 2> /dev/null || true)
+  --filter label=com.docker.compose.service=kombin-postgres \
+  --filter label=com.docker.compose.oneoff=False 2> /dev/null || true)
 if [[ -n $pg_running ]]; then
   systemctl enable --now kombin-backup.timer kombin-backup-prune.timer > /dev/null
   ok "zamanlayıcılar etkin: $(systemctl list-timers --no-pager 'kombin-*' 2> /dev/null | grep -c kombin || true) adet"

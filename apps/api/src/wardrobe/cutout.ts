@@ -21,7 +21,13 @@ import {
 import { installHash, requiredHeaderUuid } from './headers.ts';
 import { processingLoad } from './items.ts';
 import { failCleanupTx, type CleanupFailCause, type TransitionDeps } from './transitions.ts';
-import { consumeUploadFile, declaredLength, rejectProcessingLimit, sendItem } from './upload.ts';
+import {
+  consumeUploadFile,
+  declaredLength,
+  rejectProcessingLimit,
+  releaseUpload,
+  sendItem,
+} from './upload.ts';
 
 /** Kesik görüntünün en kısa kenarı (8.10 "Boyut"). */
 export const CUTOUT_MIN_SIDE = 32;
@@ -122,17 +128,17 @@ function itemIdParam(request: FastifyRequest): string {
 
 /**
  * Kabulden önce reddedilen kesik görüntü (413, 422, kota): ayrı kısa transaction'da parça kilidi ve
- * 3. adımın dalları yeniden; hâlâ açıksa temizleme `FAILED`. Dal değiştiyse ona göre yanıt.
+ * 3. adımın dalları yeniden; hâlâ açıksa temizleme `FAILED`. Dal değiştiyse ona göre hata ya da
+ * `200` (kesik görüntü arada kabul edilmiş).
  */
 async function rejectCleanup(
   ctx: AppContext,
-  reply: FastifyReply,
   userId: string,
   itemId: string,
   hash: Uint8Array,
   cause: CleanupFailCause,
   error: ApiError,
-): Promise<FastifyReply> {
+): Promise<200> {
   const deps = transitionDeps(ctx);
   const branch = await withTx(ctx.prisma, async (tx) => {
     const now = ctx.clock.now();
@@ -143,7 +149,7 @@ async function rejectCleanup(
   });
   if (branch === 'open') throw error;
   if (branch === 'timeout') throw new ApiError('CLEANUP_CLOSED');
-  if (branch === 'ok') return sendItem(ctx, reply, userId, itemId, 200);
+  if (branch === 'ok') return 200;
   throw branchError(branch);
 }
 
@@ -155,8 +161,23 @@ export async function handleCutoutUpload(
   reply: FastifyReply,
   userId: string,
 ): Promise<FastifyReply> {
-  // 2. Yol kimliği ve kurulum kimliği.
   const itemId = itemIdParam(request);
+  const status = await receiveCutout(ctx, request, userId, itemId);
+  if (status === null) return reply.hijack();
+  return sendItem(ctx, reply, userId, itemId, status);
+}
+
+/**
+ * Yanıt dışındaki her şey; gövde yarıda kesildiyse `null`. Yanıt, geçici dosya silinip bayt iade
+ * edildikten sonra yazılır (gerekçe: upload.ts `receiveUpload`).
+ */
+async function receiveCutout(
+  ctx: AppContext,
+  request: FastifyRequest,
+  userId: string,
+  itemId: string,
+): Promise<200 | 202 | null> {
+  // 2. Kurulum kimliği (yol kimliği çağıranda doğrulandı).
   const install = requiredHeaderUuid(request, HEADERS.installId, 'X-Install-Id');
   const hash = installHash(ctx.config.ipHmacKey, install);
   const deps = transitionDeps(ctx);
@@ -164,18 +185,10 @@ export async function handleCutoutUpload(
   // 3. Kilitsiz ön okuma.
   const now0 = ctx.clock.now();
   const pre = uploadBranch(await readCleanupRow(ctx.prisma, userId, itemId, false), hash, now0);
-  if (pre === 'ok') return sendItem(ctx, reply, userId, itemId, 200);
+  if (pre === 'ok') return 200;
   if (pre === 'timeout') {
     // Dallar kilit altında yeniden (arada kabul edilmiş kesik görüntü → 200).
-    return rejectCleanup(
-      ctx,
-      reply,
-      userId,
-      itemId,
-      hash,
-      'timeout',
-      new ApiError('CLEANUP_CLOSED'),
-    );
+    return rejectCleanup(ctx, userId, itemId, hash, 'timeout', new ApiError('CLEANUP_CLOSED'));
   }
   if (pre !== 'open') throw branchError(pre);
 
@@ -186,15 +199,7 @@ export async function handleCutoutUpload(
   }
   const length = declaredLength(request);
   if (length !== null && length > CUTOUT_BODY_MAX) {
-    return rejectCleanup(
-      ctx,
-      reply,
-      userId,
-      itemId,
-      hash,
-      'rejected',
-      new ApiError('PAYLOAD_TOO_LARGE'),
-    );
+    return rejectCleanup(ctx, userId, itemId, hash, 'rejected', new ApiError('PAYLOAD_TOO_LARGE'));
   }
   const reservation = await ctx.limiter.reserveAmount(
     RULES.uploadBytesHour,
@@ -215,7 +220,6 @@ export async function handleCutoutUpload(
     if (!(await ctx.capacity.current()).uploadsOpen) {
       return await rejectCleanup(
         ctx,
-        reply,
         userId,
         itemId,
         hash,
@@ -239,7 +243,7 @@ export async function handleCutoutUpload(
     if (outcome.kind === 'aborted') {
       // Yarıda kesilen gövde: hiçbir transaction yok, durum değişmez; yanıt yazılmaz.
       request.raw.destroy();
-      return reply.hijack();
+      return null;
     }
     if (outcome.kind === 'systemError') {
       // K5 K-2: disk/izin hatası; durum değişmez (kural çiğnemesi değil), geçici dosya silinir.
@@ -249,7 +253,6 @@ export async function handleCutoutUpload(
     if (outcome.kind === 'tooLarge') {
       return await rejectCleanup(
         ctx,
-        reply,
         userId,
         itemId,
         hash,
@@ -284,7 +287,6 @@ export async function handleCutoutUpload(
     if (!valid) {
       return await rejectCleanup(
         ctx,
-        reply,
         userId,
         itemId,
         hash,
@@ -341,9 +343,9 @@ export async function handleCutoutUpload(
     switch (result) {
       case 'accepted':
         keepFile = true;
-        return await sendItem(ctx, reply, userId, itemId, 202);
+        return 202;
       case 'ok':
-        return await sendItem(ctx, reply, userId, itemId, 200);
+        return 200;
       case 'processingLimit':
         return await rejectProcessingLimit(ctx);
       case 'quota':
@@ -355,8 +357,9 @@ export async function handleCutoutUpload(
         throw branchError(result);
     }
   } finally {
-    if (!keepFile) await ctx.media.remove(uploadPath).catch(() => {});
-    await reservation.settle(bytesRead);
+    await releaseUpload(ctx, request, keepFile ? null : uploadPath, () =>
+      reservation.settle(bytesRead),
+    );
   }
 }
 
